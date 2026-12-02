@@ -1,0 +1,16 @@
+-- 03: 约束与错误路径；事务语句（M6 之前 ROLLBACK 不撤销页变更，notice 里写明）。
+CREATE TABLE t (id INT PRIMARY KEY, v TEXT NOT NULL);
+INSERT INTO t VALUES (1,'a');
+SELECT count(*) FROM t;
+INSERT INTO t VALUES (1,'dup');
+INSERT INTO t VALUES (2,NULL);
+SELECT count(*) FROM t;
+BEGIN;
+INSERT INTO t VALUES (3,'c');
+COMMIT;
+SELECT count(*) FROM t;
+BEGIN;
+INSERT INTO t VALUES (4,'d');
+ROLLBACK;
+SELECT count(*) FROM t;
+SELECT DISTINCT v FROM t;

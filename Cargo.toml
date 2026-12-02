@@ -1,0 +1,12 @@
+[package]
+name = "minidb"
+version = "0.1.0"
+edition = "2021"
+description = "A teaching-grade embedded relational database written from scratch in Rust"
+license = "MIT"
+
+[dependencies]
+
+[profile.release]
+debug = true
+overflow-checks = true

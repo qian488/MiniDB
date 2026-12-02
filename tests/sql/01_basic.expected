@@ -1,0 +1,25 @@
+表 users 已创建（自动创建主键索引 pk_users ON id）
+已插入 3 行到 users
+id | name  | score
+---+-------+------
+1  | alice | 9.5  
+2  | bob   | 7.25 
+3  | carol | 8.0  
+(3 行)
+count
+-----
+1    
+(1 行)
+已更新 1 行于 users
+name  | score
+------+------
+bob   | 10.0 
+alice | 9.5  
+carol | 8.0  
+(3 行)
+已删除 1 行于 users
+id | name 
+---+------
+2  | bob  
+3  | carol
+(2 行)

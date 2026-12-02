@@ -1,0 +1,32 @@
+表 dept 已创建（自动创建主键索引 pk_dept ON id）
+表 emp 已创建（自动创建主键索引 pk_emp ON id）
+已插入 2 行到 dept
+已插入 4 行到 emp
+name  | dname | salary
+------+-------+-------
+alice | rd    | 100.5 
+carol | sales | 80.25 
+(2 行)
+name
+----
+dave
+(1 行)
+name 
+-----
+bob  
+carol
+(2 行)
+plan                                                                                                 
+-----------------------------------------------------------------------------------------------------
+Project [name]
+  IndexScan pk_emp ON emp  [id = 3]  [proj: 0, 1]  [filter: (id = 3)]
+-- columns: name
+(1 行)
+plan                                                                                                                                              
+--------------------------------------------------------------------------------------------------------------------------------------------------
+Project [name]
+  NestedLoopJoin  [on: (did = id)]
+    SeqScan emp e  [filter: ((did = 1) AND (active = true))]
+    SeqScan dept d
+-- columns: name
+(1 行)
