@@ -106,7 +106,10 @@ fn ddl_dml_select_roundtrip() {
         ]
     );
     assert_eq!(t.one("SELECT count(*) FROM t"), Value::Int(3));
-    assert_eq!(t.one("SELECT count(id) FROM t WHERE score > 2"), Value::Int(2));
+    assert_eq!(
+        t.one("SELECT count(id) FROM t WHERE score > 2"),
+        Value::Int(2)
+    );
     t.close();
 }
 
@@ -160,10 +163,7 @@ fn unique_index_rejects_duplicates() {
     t.run("CREATE TABLE u (id INT, code TEXT)");
     t.run("CREATE UNIQUE INDEX uq_code ON u (code)");
     t.run("INSERT INTO u VALUES (1,'x')");
-    let err = t
-        .db()
-        .execute("INSERT INTO u VALUES (2,'x')")
-        .unwrap_err();
+    let err = t.db().execute("INSERT INTO u VALUES (2,'x')").unwrap_err();
     assert!(matches!(err, DbError::AlreadyExists(_)), "{err:?}");
     // 主键重复同样被拒
     t.run("CREATE TABLE p (id INT PRIMARY KEY)");
@@ -195,9 +195,13 @@ fn join_order_limit_offset() {
     t.run("INSERT INTO d VALUES (1,'x'),(2,'y'),(3,'z')");
     t.run("INSERT INTO e VALUES (1,'p'),(1,'q'),(3,'r')");
 
-    let mut rows = t.rows("SELECT d.name, e.tag FROM d JOIN e ON d.id = e.did ORDER BY d.name, e.tag");
+    let mut rows =
+        t.rows("SELECT d.name, e.tag FROM d JOIN e ON d.id = e.did ORDER BY d.name, e.tag");
     assert_eq!(rows.len(), 3);
-    assert_eq!(rows[0], vec![Value::Text("x".into()), Value::Text("p".into())]);
+    assert_eq!(
+        rows[0],
+        vec![Value::Text("x".into()), Value::Text("p".into())]
+    );
 
     rows = t.rows("SELECT d.name FROM d JOIN e ON d.id = e.did ORDER BY d.name DESC LIMIT 1");
     assert_eq!(rows, vec![vec![Value::Text("z".into())]]);
@@ -242,7 +246,11 @@ fn explain_never_executes() {
         let plan = t.one(sql);
         assert!(matches!(plan, Value::Text(_)), "{sql}");
     }
-    assert_eq!(t.one("SELECT count(*) FROM x"), Value::Int(3), "EXPLAIN 不能改数据");
+    assert_eq!(
+        t.one("SELECT count(*) FROM x"),
+        Value::Int(3),
+        "EXPLAIN 不能改数据"
+    );
 }
 
 #[test]

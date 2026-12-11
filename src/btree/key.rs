@@ -236,17 +236,7 @@ mod tests {
 
     #[test]
     fn int_encoding_preserves_order() {
-        let samples = [
-            i64::MIN,
-            -1_000_000,
-            -2,
-            -1,
-            0,
-            1,
-            2,
-            1_000_000,
-            i64::MAX,
-        ];
+        let samples = [i64::MIN, -1_000_000, -2, -1, 0, 1, 2, 1_000_000, i64::MAX];
         for w in samples.windows(2) {
             let a = bytes_of(&[Value::Int(w[0])]);
             let b = bytes_of(&[Value::Int(w[1])]);

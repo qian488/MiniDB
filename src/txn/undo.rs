@@ -102,7 +102,9 @@ fn apply_inverse(
             }
         }
         // 索引插入 → 逻辑删除该条目
-        Payload::BtreeInsert { index_id, entry, .. } => {
+        Payload::BtreeInsert {
+            index_id, entry, ..
+        } => {
             let Some((key, rid)) = node::decode_leaf_entry(entry) else {
                 return Ok(()); // 内部节点条目：不撤销
             };
@@ -120,7 +122,9 @@ fn apply_inverse(
             }
         }
         // 索引删除 → 重新插入该条目
-        Payload::BtreeDelete { index_id, entry, .. } => {
+        Payload::BtreeDelete {
+            index_id, entry, ..
+        } => {
             let Some((key, rid)) = node::decode_leaf_entry(entry) else {
                 return Ok(());
             };

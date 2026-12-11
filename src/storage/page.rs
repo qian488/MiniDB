@@ -366,8 +366,10 @@ impl Page {
         let slot_start = PAGE_HEADER_SIZE + pos as usize * SLOT_SIZE;
         let moved = (count - pos - 1) as usize * SLOT_SIZE;
         if moved > 0 {
-            self.data
-                .copy_within(slot_start + SLOT_SIZE..slot_start + SLOT_SIZE + moved, slot_start);
+            self.data.copy_within(
+                slot_start + SLOT_SIZE..slot_start + SLOT_SIZE + moved,
+                slot_start,
+            );
         }
         let last = PAGE_HEADER_SIZE + (count as usize - 1) * SLOT_SIZE;
         self.data[last..last + SLOT_SIZE].fill(0);
@@ -795,7 +797,10 @@ mod tests {
             }
             assert!(count < 10, "填充循环异常");
         }
-        assert!(count >= 3, "4096 页应至少容纳 3 条 1000B 记录，实际 {count}");
+        assert!(
+            count >= 3,
+            "4096 页应至少容纳 3 条 1000B 记录，实际 {count}"
+        );
         page.verify(1).unwrap();
     }
 

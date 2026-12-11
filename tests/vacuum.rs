@@ -160,7 +160,10 @@ fn vacuum_on_a_clean_table_changes_nothing() {
     seed(&mut db, 200);
 
     let msg = notice(&mut db, "VACUUM t");
-    assert!(msg.contains("回收 0 行版本"), "没有死版本时应如实报 0: {msg}");
+    assert!(
+        msg.contains("回收 0 行版本"),
+        "没有死版本时应如实报 0: {msg}"
+    );
     assert_eq!(count(&mut db, "t"), 200);
 }
 
@@ -208,7 +211,10 @@ fn vacuum_survives_reopen() {
 
     let mut db = tmp.open();
     assert_eq!(count(&mut db, "t"), 100);
-    assert_eq!(one(&mut db, "SELECT a FROM t WHERE id = 400"), Value::Int(400 % 17));
+    assert_eq!(
+        one(&mut db, "SELECT a FROM t WHERE id = 400"),
+        Value::Int(400 % 17)
+    );
 }
 
 // ---------- 3. 只回收「已终结」的版本 ----------
@@ -275,7 +281,11 @@ fn vacuum_page_image_is_replayed_after_a_crash() {
     drop(db);
 
     let mut db = tmp.open();
-    assert_eq!(count(&mut db, "t"), 100, "崩溃后 VACUUM 的结果必须由 redo 补齐");
+    assert_eq!(
+        count(&mut db, "t"),
+        100,
+        "崩溃后 VACUUM 的结果必须由 redo 补齐"
+    );
     assert_eq!(one(&mut db, "SELECT payload FROM t WHERE id = 300"), {
         Value::Text("x".repeat(200))
     });
@@ -345,20 +355,28 @@ fn randomized_vacuum_never_changes_the_visible_state() {
             // 删除
             let pick = rng.below(model.len() as u64) as usize;
             let (id, _) = model.remove(pick);
-            db.execute(&format!("DELETE FROM t WHERE id = {id}")).unwrap();
+            db.execute(&format!("DELETE FROM t WHERE id = {id}"))
+                .unwrap();
         } else if op < 92 {
             // 回滚掉的插入：占空间但不可见
             db.execute("BEGIN").unwrap();
             let a = rng.below(20) as i64;
-            db.execute(&format!("INSERT INTO t VALUES ({}, {a}, 'ghost')", 100_000 + round))
-                .unwrap();
+            db.execute(&format!(
+                "INSERT INTO t VALUES ({}, {a}, 'ghost')",
+                100_000 + round
+            ))
+            .unwrap();
             db.execute("ROLLBACK").unwrap();
         } else {
             notice(&mut db, "VACUUM t");
         }
 
         // 每一轮都核对：行数、（按 a 分组的计数）必须与模型一致
-        assert_eq!(count(&mut db, "t"), model.len() as i64, "第 {round} 轮行数不对");
+        assert_eq!(
+            count(&mut db, "t"),
+            model.len() as i64,
+            "第 {round} 轮行数不对"
+        );
         for a in 0..20i64 {
             let want = model.iter().filter(|(_, x)| *x == a).count() as i64;
             let got = match one(&mut db, &format!("SELECT count(*) FROM t WHERE a = {a}")) {

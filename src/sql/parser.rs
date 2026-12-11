@@ -38,7 +38,9 @@ pub fn parse_one(src: &str) -> Result<Stmt> {
             col: 1,
             msg: "空语句".into(),
         }),
-        n => Err(DbError::Unsupported(format!("一次只能执行一条语句，收到 {n} 条"))),
+        n => Err(DbError::Unsupported(format!(
+            "一次只能执行一条语句，收到 {n} 条"
+        ))),
     }
 }
 
@@ -181,9 +183,10 @@ impl Parser {
                 self.pos += 1;
                 let inner = self.statement()?;
                 match inner {
-                    Stmt::Select(_) | Stmt::Update { .. } | Stmt::Delete { .. } | Stmt::Insert { .. } => {
-                        Ok(Stmt::Explain(Box::new(inner)))
-                    }
+                    Stmt::Select(_)
+                    | Stmt::Update { .. }
+                    | Stmt::Delete { .. }
+                    | Stmt::Insert { .. } => Ok(Stmt::Explain(Box::new(inner))),
                     other => Err(self.err(&format!("EXPLAIN 不支持 {} 语句", other.name()))),
                 }
             }
@@ -394,9 +397,9 @@ impl Parser {
 
         let mut from = Vec::new();
         if self.eat_kw("FROM") {
-            from.push(self.from_item()?);
+            from.push(self.parse_from_item()?);
             while self.eat_sym(",") {
-                from.push(self.from_item()?);
+                from.push(self.parse_from_item()?);
             }
         }
 
@@ -452,7 +455,7 @@ impl Parser {
         })
     }
 
-    fn from_item(&mut self) -> Result<FromItem> {
+    fn parse_from_item(&mut self) -> Result<FromItem> {
         let base = self.table_ref()?;
         let mut joins = Vec::new();
         loop {
@@ -521,11 +524,7 @@ impl Parser {
     /// 优先级爬升：`min_prec` 以下的运算符不在本层结合。
     fn parse_binary(&mut self, min_prec: u8) -> Result<Expr> {
         let mut left = self.parse_unary()?;
-        loop {
-            let (op, prec) = match self.peek_binop() {
-                Some(v) => v,
-                None => break,
-            };
+        while let Some((op, prec)) = self.peek_binop() {
             if prec < min_prec {
                 break;
             }
@@ -674,10 +673,7 @@ impl Parser {
                                 name: col,
                             });
                         }
-                        Ok(Expr::Column {
-                            table: None,
-                            name,
-                        })
+                        Ok(Expr::Column { table: None, name })
                     }
                 }
             }
@@ -747,13 +743,21 @@ mod tests {
         };
         // 顶层应该是 AND，左孩子是比较，比较的左边是 +，其右边是 *
         match e {
-            Expr::Binary { op: BinOp::And, left, .. } => match *left {
+            Expr::Binary {
+                op: BinOp::And,
+                left,
+                ..
+            } => match *left {
                 Expr::Binary {
                     op: BinOp::Eq,
                     left: l,
                     ..
                 } => match *l {
-                    Expr::Binary { op: BinOp::Add, right, .. } => {
+                    Expr::Binary {
+                        op: BinOp::Add,
+                        right,
+                        ..
+                    } => {
                         assert!(matches!(*right, Expr::Binary { op: BinOp::Mul, .. }))
                     }
                     other => panic!("{other:?}"),
@@ -812,7 +816,9 @@ mod tests {
     fn count_star_and_is_null() {
         assert!(parse_one("select count(*) from t").is_ok());
         match one("select * from t where a is not null") {
-            Stmt::Select(s) => assert!(matches!(s.filter, Some(Expr::IsNull { negated: true, .. }))),
+            Stmt::Select(s) => {
+                assert!(matches!(s.filter, Some(Expr::IsNull { negated: true, .. })))
+            }
             other => panic!("{other:?}"),
         }
     }
@@ -832,10 +838,7 @@ mod tests {
 
     #[test]
     fn explain_wraps_only_dml() {
-        assert!(matches!(
-            one("explain select * from t"),
-            Stmt::Explain(_)
-        ));
+        assert!(matches!(one("explain select * from t"), Stmt::Explain(_)));
         assert!(parse_one("explain create table t (a int)").is_err());
     }
 

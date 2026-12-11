@@ -18,7 +18,11 @@ fn temp_path(tag: &str) -> PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    std::env::temp_dir().join(format!("minidb_it_{tag}_{}_{}.db", std::process::id(), nanos))
+    std::env::temp_dir().join(format!(
+        "minidb_it_{tag}_{}_{}.db",
+        std::process::id(),
+        nanos
+    ))
 }
 
 fn schema() -> Schema {
@@ -101,10 +105,7 @@ fn hundred_thousand_rows_survive_reopen() {
             let bytes = make_row(&schema, probe);
             let tuple = Tuple::decode(&schema, &bytes).unwrap();
             assert_eq!(tuple.values[0], Value::Int(probe as i64));
-            assert_eq!(
-                tuple.values[1],
-                Value::Text(format!("user-{probe:07}"))
-            );
+            assert_eq!(tuple.values[1], Value::Text(format!("user-{probe:07}")));
         }
     }
 

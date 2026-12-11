@@ -810,8 +810,13 @@ pub type Result<T> = std::result::Result<T, DbError>;
 
 ## 12. 里程碑（每个都有可运行的验收）
 
-**进度（2026-12-02）**：M0–M10 已完成，**286 个测试全绿 + 1 个 `#[ignore]` 慢测试**（零编译告警）。
-代码 20.9k 行：`src/` 16.0k（其中各模块 `#[cfg(test)]` 约 3.4k）、`tests/` 4.7k、`examples/` 0.3k。
+**进度（2026-12-11）**：M0–M11 已完成，**286 个测试全绿 + 1 个 `#[ignore]` 慢测试**
+（`cargo fmt --check` 与 `cargo clippy -- -D warnings` 均零告警）。代码 21.3k 行：
+`src/` 16.2k（其中各模块 `#[cfg(test)]` 约 3.4k）、`tests/` 4.8k、`examples/` 0.3k。
+另有 `README.md`、`docs/`（2 份）、CI 配置。
+
+M11 的实际收获不是文档本身，而是**发现 `.gitignore` 的 `wal/` 规则把整个 `src/wal/` 模块
+排除在版本库之外**——本地测试一直是绿的，但从 GitHub 克隆这份代码根本编译不过（§25 第 1 条）。
 
 - M2 验收：「10 万行 + 8 帧 buffer pool 强制淘汰 + 重开逐字节一致」在 `tests/heap_100k.rs` 通过
   （`evictions=1381, writes=1381, hits=102776`）。
@@ -919,6 +924,7 @@ P3 运维 / W 明确不做）。其中最紧的是 P0-2 事务号上限检测，
 | **M8 流式扫描与早停** ✅ | `HeapCursor`、`LIMIT` 早停、有界 `Sort`、`count(*)` 快路径 | `LIMIT 10` 的延迟与表大小无关（9µs，改前 56ms）；`tests/stream_scan.rs` 11 个用例 | ~500 行 |
 | **M9 物理回收** ✅ | `Page::compact`、`TableHeap::vacuum`、`free_hint` 复用、WAL `PageImage`、`VACUUM [表]` | 删除 90% 后重插，有 `VACUUM` 比没有少 60+ 页；`tests/vacuum.rs` 10 个用例（含崩溃重放） | ~450 行 |
 | **M10 缺口补齐** ✅ | 整库排他锁、`decode_selected` 投影裁剪、WAL `base_lsn` + checkpoint 换文件、SQLite 差分、百万行崩溃验收 | 第二个句柄拿到 `Locked`；`EXPLAIN` 出现 `[proj: ...]`；checkpoint 后 WAL 只剩 12 字节；1 万条语句与 SQLite 一致；1M × 200 崩溃通过 | ~700 行 |
+| **M11 工程基建** ✅ | README、GitHub Actions CI、`cargo fmt` + `clippy -D warnings` 全绿、`.gitattributes` 锁定 LF、模块重命名去同名告警 | `cargo fmt --all -- --check` 通过；`cargo clippy --all-targets -- -D warnings` 零告警；CI 四个 job（check / diff / slow）本地逐条跑通；README 里的 SQL 与 Rust 示例逐条实测 | ~400 行 |
 
 顺序不可交换：**M3 必须在 M4 之前完成**——B+Tree 一旦开始写，页格式与 LSN 语义就被固化，再回头补 WAL 要重写全部页操作。
 
@@ -926,11 +932,14 @@ P3 运维 / W 明确不做）。其中最紧的是 P0-2 事务号上限检测，
 
 ## 13. 目录结构
 
-下表是**目标结构**，`✅` 标记的部分已由 M0–M10 落地（实际文件与行数以 `ls`/`wc -l` 为准）。
+下表是**目标结构**，`✅` 标记的部分已由 M0–M11 落地（实际文件与行数以 `ls`/`wc -l` 为准）。
 
 ```
 MiniDB/
 ├── Cargo.toml
+├── README.md                ✅ 30 秒上手、SQL 子集、架构、性能、测试、边界（M11）
+├── .github/workflows/ci.yml ✅ CI：fmt + clippy -D warnings + test + 差分对拍 + 慢验收
+├── .gitattributes           # 锁定 LF 换行（M11：Windows 的 autocrlf 会打破快照比对）
 ├── docs/
 │   ├── DESIGN.md            # 本文档
 │   └── FORMAT.md            # 字节级对照表（同源，勿各自演化）
@@ -944,8 +953,8 @@ MiniDB/
 │   ├── heap/                ✅ table_heap（扫描游标 + vacuum 压缩 + free_hint 复用）
 │   ├── btree/               ✅ key node tree
 │   ├── db.rs                ✅ 打开顺序：pager → recover → wal → pool
-│   ├── wal/                 ✅ record wal recovery
-│   ├── catalog/             ✅ catalog.rs（三张系统表 + 自举 + 内存元数据）
+│   ├── wal/                 ✅ record log（写入器）recovery
+│   ├── catalog/             ✅ tables.rs（三张系统表 + 自举 + 内存元数据）
 │   ├── sql/                 ✅ lexer ast parser
 │   ├── exec/                ✅ binder plan expr executor range（谓词 → 索引字节区间）
 │   └── txn/                 ✅ manager.rs（状态表 + 快照可见性）undo.rs（日志驱动撤销）
@@ -1186,11 +1195,14 @@ MiniDB/
 
 这一档是 2026-12-11 复核时补的：内核已经能用，但**外人拿到手跑不起来、也看不出来它能做什么**。
 
-| 编号 | 待办 | 现状（缺什么） | 做完的标志 | 规模 |
-| --- | --- | --- | --- | --- |
-| P2-0 | README | 仓库里只有 `docs/DESIGN.md`（1228 行）与 `docs/FORMAT.md`。**没有 README**：陌生人打开仓库不知道这是什么、怎么编译、怎么跑、SQL 支持到哪 | 首页说清「是什么 / 30 秒上手 / 支持的 SQL 子集 / 架构一张图 / 现状与边界（诚实写明单写者） / 测试怎么跑」 | S |
-| P2-0b | CI | 没有 `.github/workflows`。测试只能靠本地手动跑，而这个项目的沙箱环境里全量测试要几分钟 | GitHub Actions：build + test + clippy + fmt check；`sqlite_diff`（需 python）与 `durability_1m`（6 分钟）分别标 `continue-on-error` 与 nightly | S |
-| P2-0c | clippy 告警清零 | lib 有 5 条、lib test 7 条告警（`&PathBuf` 应为 `&Path`、复杂类型、`items after test module` 等），都是小问题但会稀释真正重要的告警 | `cargo clippy --all-targets -- -D warnings` 干净通过 | S |
+**这一档 M11 已全部完成（2026-12-11）**：
+
+| 编号 | 待办 | 结果 | 规模 |
+| --- | --- | --- | --- |
+| P2-0 | README | `README.md`：30 秒上手、支持的 SQL（含明确不支持清单）、库调用示例、架构图、性能表、测试矩阵、现状与边界 | S |
+| P2-0b | CI | `.github/workflows/ci.yml`：三个 job——`check`（fmt + clippy -D warnings + build + test + CLI 冒烟）、`diff`（SQLite 差分对拍）、`slow`（百万行 × 200 崩溃，周一 04:17 定时） | S |
+| P2-0c | clippy 告警清零 | 7 条全部清零，`cargo clippy --all-targets -- -D warnings` 通过。其中两条是**结构性**的：`catalog/catalog.rs` 与 `wal/wal.rs` 与父模块同名（`module_inception`），已重命名为 `catalog/tables.rs` 与 `wal/log.rs` | S |
+| P2-0d | `cargo fmt` 全绿 | 格式化前仓库**从未通过过** `cargo fmt --check`；格式化涉及 40 个文件，改完 286 个测试仍全绿 | S |
 
 ### 24.4 P3 — 性能与表达力
 
@@ -1223,15 +1235,15 @@ MiniDB/
 | W-3 | 复制 / 分布式 / 列存 / JIT | 与「单机教学内核」的目标直接冲突 |
 | W-4 | 外键 / `CHECK` 约束 | 跨表约束检查与级联删除的成本高于收益，教学项目里维护成本会挤掉主线 |
 
-### 24.7 建议路线（2026-12-11 复核后修订）
+### 24.7 建议路线（2026-12-11 复核并执行 M11 后修订）
 
 复核结论：**内核已经站得住**（286 测试全绿、§1.3 五条判据达标），真正的短板不在内核，
 而在两处——「并发」这一块结构性缺失，以及「没人能第一次就跑起来」的工程基建。
 
-- **先做 M11 = 工程基建（P2-0 全部）**：README + CI + clippy 清零。
-  这三件加起来不到一天，却决定了这个仓库对别人是「能跑的数据库」还是「一堆 Rust 文件」。
-  理由很直白：一个数据库内核再完整，README 缺失时没人知道该敲什么 SQL；
-  CI 缺失时没人知道它现在是不是还绿着。
+- ~~**M11 = 工程基建（P2-0 全部）**~~ → **已完成**：README + CI + clippy 清零 + fmt 全绿。
+  做完的最大收获不是文档本身，是**发现了一个会让仓库彻底跑不起来的缺陷**：
+  `.gitignore` 里的 `wal/` 规则同时匹配了 `src/wal/`，整个 WAL 模块（4 个文件、2000+ 行）
+  从来没进过版本库——从 GitHub 克隆这份代码根本编译不过（§24.8）。
 - **然后 M12 = P1-1 并发事务**。它是唯一还属于「结构性缺失」的一块，其余都是能力扩展。
   越晚做越贵：现在 `Snapshot` 只有约 20 处构造点（`executor.rs` 18、`table_heap.rs` 8），
   `BufferPool` 用 `Rc<RefCell<Frame>>`（非 `Send`），改动面还可控。拆成三步走：
@@ -1244,3 +1256,16 @@ MiniDB/
   瓶颈却选择不改」的问题。
 - **P0-2 保留在「顺手做」的级别**：它不是静默坏数据（`checked_add` 已经挡住了回绕），
   真正的问题只是错误类型不面向用户。改错误分类 + 提示文案，半天内可以搭着别的事做完。
+
+---
+
+## 25. M11 踩坑记录
+
+| # | 现象 | 根因 | 修法 |
+| --- | --- | --- | --- |
+| 1 | **从 GitHub 克隆后根本编译不过**：`src/wal` 模块不存在 | `.gitignore` 里写了 `wal/`，本意是忽略「运行时产生的 WAL 文件目录」，但这条规则**同时匹配 `src/wal/`**——整个 WAL 模块（`mod.rs` / `record.rs` / `wal.rs` / `recovery.rs`，2000+ 行）从来没进过版本管理。初始提交 `6ce3104` 的 69 个文件里没有它，而本地 `cargo test` 一直是绿的——因为**本地文件在，只是不在 Git 里** | 把规则改成 `/wal/`（前导斜杠锚定到仓库根目录）。教训是：**`.gitignore` 的目录规则必须写前导斜杠**，否则它会命中任意层级的同名目录。而且这类缺陷只有「从零克隆一次」才暴露，本地永远发现不了 |
+| 2 | `cargo clippy` 报 `module has the same name as its containing module`（2 条） | `catalog/catalog.rs` 与 `wal/wal.rs` 都与父模块同名 | 重命名为 `catalog/tables.rs` 与 `wal/log.rs`，同步改 8 处 `crate::wal::wal::` 路径。**告警本身是风格问题，但同名模块确实妨碍阅读**——`wal::wal::Wal` 这种路径读起来像绕口令 |
+| 3 | `cargo fmt --check` 从来没通过过（40 个文件） | 之前每次改代码都是手工编辑，从没跑过 rustfmt | 一次性 `cargo fmt --all`，改完 286 个测试仍全绿。**大范围格式化是有风险的动作**，必须配一次全量回归才敢提交 |
+| 4 | 本地 `fmt --check` 过、Linux CI 上却可能失败 | Windows 的 `core.autocrlf=true` 把工作区文件 checkout 成 CRLF，而 rustfmt 输出 LF；CI 在 Linux 上检出 LF。两边对「什么是规范格式」的判断不一致 | 加 `.gitattributes`：`*.rs text eol=lf`（以及 `*.toml` / `*.yml` / `*.md` / `*.sql` / `*.expected`）。用 `git add --renormalize .` 把索引里的 74 个文件全部规范成 LF。**快照测试（逐字节比对）最怕换行符变化**，这条规则同时保护了它 |
+| 5 | `clippy` 清零后冒出**新的**告警（`variable does not need to be mutable`） | 修 `type_complexity` 时把元组改成命名结构体，解构方式跟着变了，`mut acc` 变成多余的 | 再修一轮。**告警清零是收敛过程，不是一遍过**——每修一条都可能暴露下一条 |
+| 6 | README 里的示例输出格式写错了 | 我按「表格框线」写了，实际输出是 `id \| name \| age` 的管道格式 | 写完立刻把 README 里的每条 SQL 灌进 CLI 跑一遍，把**库调用示例**也真的建了个 crate 编译运行。**README 里没被执行过的示例等于假文档** |

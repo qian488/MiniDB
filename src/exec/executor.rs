@@ -79,9 +79,7 @@ pub fn execute(
                 notice: None,
             })
         }
-        Plan::Insert {
-            table_id, rows, ..
-        } => {
+        Plan::Insert { table_id, rows, .. } => {
             let vis = Snapshot::new(db.current_txn(), txns);
             exec_insert(pool, catalog, table_id, &rows, &vis)
         }
@@ -94,7 +92,9 @@ pub fn execute(
             let vis = Snapshot::new(db.current_txn(), txns);
             exec_update(pool, catalog, table_id, &input, &assigns, &vis)
         }
-        Plan::Delete { table_id, input, .. } => {
+        Plan::Delete {
+            table_id, input, ..
+        } => {
             let vis = Snapshot::new(db.current_txn(), txns);
             exec_delete(pool, catalog, table_id, &input, &vis)
         }
@@ -125,7 +125,10 @@ pub fn execute(
         }
         Plan::CreateTable { name, schema } => {
             let pk = schema.primary_key_index();
-            let pk_col = schema.columns().get(pk.unwrap_or(0)).map(|c| c.name.clone());
+            let pk_col = schema
+                .columns()
+                .get(pk.unwrap_or(0))
+                .map(|c| c.name.clone());
             let table_id = catalog.create_table(pool, &name, schema)?;
             let mut msg = format!("表 {name} 已创建");
             if let (Some(pk_idx), Some(col)) = (pk, pk_col) {
@@ -524,7 +527,12 @@ impl<'a> Exec<'a> {
 
 /// 比较两行的排序键。求值错误塞进 `err`——`sort_by` / `binary_search_by` 的
 /// 闭包只能返回 `Ordering`，没有地方放 `Result`。
-fn compare_rows(a: &[Value], b: &[Value], keys: &[(Expr, bool)], err: &mut Option<DbError>) -> Ordering {
+fn compare_rows(
+    a: &[Value],
+    b: &[Value],
+    keys: &[(Expr, bool)],
+    err: &mut Option<DbError>,
+) -> Ordering {
     if err.is_some() {
         return Ordering::Equal;
     }
@@ -545,10 +553,7 @@ fn compare_rows(a: &[Value], b: &[Value], keys: &[(Expr, bool)], err: &mut Optio
     Ordering::Equal
 }
 
-fn full_sort(
-    input: &mut Exec<'_>,
-    keys: &[(Expr, bool)],
-) -> Result<Vec<Vec<Value>>> {
+fn full_sort(input: &mut Exec<'_>, keys: &[(Expr, bool)]) -> Result<Vec<Vec<Value>>> {
     let mut buf = Vec::new();
     while let Some(r) = input.next()? {
         buf.push(r);
@@ -681,11 +686,7 @@ fn build<'a>(
             input: Box::new(build(input, pool, catalog, vis)?),
             items: items.clone(),
         },
-        Node::Join {
-            left,
-            right,
-            on,
-        } => {
+        Node::Join { left, right, on } => {
             // 右表在左边之上，所以左表的列下标保持不变——这是 binder 建 scope 的顺序
             let l = build(left, pool, catalog, vis)?;
             let r = build(right, pool, catalog, vis)?;
@@ -716,7 +717,9 @@ fn build<'a>(
             // （M8）。注意必须留 `offset + n` 行——前 offset 行会被上面的
             // Limit 丢掉，只留 n 行就不够了。
             if let Some(n) = limit {
-                if let Some(exec) = build_limited(input, *offset as usize + *n as usize, pool, catalog, vis)? {
+                if let Some(exec) =
+                    build_limited(input, *offset as usize + *n as usize, pool, catalog, vis)?
+                {
                     return Ok(Exec::Limit {
                         input: Box::new(exec),
                         limit: *limit,
@@ -817,11 +820,7 @@ fn exec_insert(
         .ok_or_else(|| DbError::NotFound(format!("表 #{table_id}")))?
         .clone();
     let schema = meta.schema.clone();
-    let indexes: Vec<IndexMeta> = catalog
-        .indexes_for(table_id)
-        .into_iter()
-        .cloned()
-        .collect();
+    let indexes: Vec<IndexMeta> = catalog.indexes_for(table_id).into_iter().cloned().collect();
 
     let mut inserted = 0usize;
     for row in rows {
@@ -872,11 +871,7 @@ fn exec_update(
         .ok_or_else(|| DbError::NotFound(format!("表 #{table_id}")))?
         .clone();
     let schema = meta.schema.clone();
-    let indexes: Vec<IndexMeta> = catalog
-        .indexes_for(table_id)
-        .into_iter()
-        .cloned()
-        .collect();
+    let indexes: Vec<IndexMeta> = catalog.indexes_for(table_id).into_iter().cloned().collect();
 
     let txn = vis.self_txn.unwrap_or(0);
     let victims = collect_rid_rows(pool, catalog, input, vis)?;
@@ -931,11 +926,7 @@ fn exec_delete(
         .table_by_id(table_id)
         .ok_or_else(|| DbError::NotFound(format!("表 #{table_id}")))?
         .clone();
-    let indexes: Vec<IndexMeta> = catalog
-        .indexes_for(table_id)
-        .into_iter()
-        .cloned()
-        .collect();
+    let indexes: Vec<IndexMeta> = catalog.indexes_for(table_id).into_iter().cloned().collect();
 
     let txn = vis.self_txn.unwrap_or(0);
     let victims = collect_rid_rows(pool, catalog, input, vis)?;
@@ -978,9 +969,7 @@ fn index_scan_rows(
     let rids = index_scan_rids(pool, catalog, table_id, index_id, bounds)?;
     let mut out = Vec::with_capacity(rids.len());
     for rid in rids {
-        if let Some(values) =
-            fetch_indexed_row(pool, catalog, table_id, filter, None, vis, rid)?
-        {
+        if let Some(values) = fetch_indexed_row(pool, catalog, table_id, filter, None, vis, rid)? {
             out.push((rid, values));
         }
     }
@@ -1008,10 +997,15 @@ fn index_scan_rids(
     }
     let tree = BTree::open(pool, idx.index_id, idx.anchor_page)?;
     let mut rids = Vec::new();
-    tree.scan_half_open(pool, bounds.lower.as_deref(), bounds.upper.as_deref(), |_key, rid| {
-        rids.push(rid);
-        Ok(())
-    })?;
+    tree.scan_half_open(
+        pool,
+        bounds.lower.as_deref(),
+        bounds.upper.as_deref(),
+        |_key, rid| {
+            rids.push(rid);
+            Ok(())
+        },
+    )?;
     Ok(rids)
 }
 
@@ -1313,7 +1307,8 @@ mod tests {
     #[test]
     fn update_maintains_indexes() {
         let mut f = Fixture::new("upd");
-        f.run("create table u (id int primary key, v text)").unwrap();
+        f.run("create table u (id int primary key, v text)")
+            .unwrap();
         f.run("create index idx_v on u (v)").unwrap();
         f.run("insert into u values (1,'x'),(2,'y')").unwrap();
         f.run("update u set v = 'z' where id = 1").unwrap();
@@ -1360,10 +1355,7 @@ mod tests {
         f.run("insert into a values (1),(2)").unwrap();
         f.run("insert into b values (10),(20)").unwrap();
         assert_eq!(f.rows("select * from a, b").len(), 4);
-        assert_eq!(
-            f.rows("select 1 + 2"),
-            vec![vec![Value::Int(3)]]
-        );
+        assert_eq!(f.rows("select 1 + 2"), vec![vec![Value::Int(3)]]);
     }
 
     #[test]
@@ -1384,10 +1376,7 @@ mod tests {
         f.keep = true;
         drop(f);
         let mut f = Fixture::open_at(path.clone());
-        assert_eq!(
-            f.rows("select count(*) from t"),
-            vec![vec![Value::Int(3)]]
-        );
+        assert_eq!(f.rows("select count(*) from t"), vec![vec![Value::Int(3)]]);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(crate::db::wal_path_for(&path));
     }
@@ -1399,10 +1388,7 @@ mod tests {
         assert!(f.run("insert into n values (null, 1.0)").is_err());
         // INT 字面量可以写进 REAL 列
         f.run("insert into n values (1, 2)").unwrap();
-        assert_eq!(
-            f.rows("select v from n"),
-            vec![vec![Value::Real(2.0)]]
-        );
+        assert_eq!(f.rows("select v from n"), vec![vec![Value::Real(2.0)]]);
     }
 
     #[test]

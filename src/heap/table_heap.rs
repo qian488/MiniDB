@@ -349,7 +349,13 @@ impl TableHeap {
     ///
     /// `by_txn` 只影响「换槽位」这条路径：旧版本要标成「被谁删除」，否则它
     /// 会永远可见（新版本插进去、旧版本还在，一次 UPDATE 变成两行）。
-    pub fn update(&mut self, pool: &BufferPool, rid: Rid, record: &[u8], by_txn: u32) -> Result<Rid> {
+    pub fn update(
+        &mut self,
+        pool: &BufferPool,
+        rid: Rid,
+        record: &[u8],
+        by_txn: u32,
+    ) -> Result<Rid> {
         if record.is_empty() {
             return Err(DbError::Internal("不能写入空记录"));
         }
@@ -565,7 +571,13 @@ impl TableHeap {
 
             let current = page_id;
             for (slot_id, bytes) in &records {
-                f(Rid { page_id: current, slot_id: *slot_id }, bytes)?;
+                f(
+                    Rid {
+                        page_id: current,
+                        slot_id: *slot_id,
+                    },
+                    bytes,
+                )?;
                 visited += 1;
             }
             page_id = next;
@@ -614,7 +626,13 @@ impl TableHeap {
             };
             let current = page_id;
             for (slot_id, bytes) in &records {
-                f(Rid { page_id: current, slot_id: *slot_id }, bytes)?;
+                f(
+                    Rid {
+                        page_id: current,
+                        slot_id: *slot_id,
+                    },
+                    bytes,
+                )?;
                 visited += 1;
             }
             page_id = next;
@@ -826,7 +844,11 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        std::env::temp_dir().join(format!("minidb_heap_{tag}_{}_{}.db", std::process::id(), nanos))
+        std::env::temp_dir().join(format!(
+            "minidb_heap_{tag}_{}_{}.db",
+            std::process::id(),
+            nanos
+        ))
     }
 
     fn cleanup(path: &Path) {
@@ -868,7 +890,10 @@ mod tests {
         }
         // 每行约 27 字节（8B id + 1B len + 10B text + 8B slot），200 行放不进单页
         let pages = heap.page_chain_len(&pool).unwrap();
-        assert!((2..=3).contains(&pages), "200 条小记录应占 2~3 页，实际 {pages}");
+        assert!(
+            (2..=3).contains(&pages),
+            "200 条小记录应占 2~3 页，实际 {pages}"
+        );
         assert_eq!(heap.scan(&pool, |_, _| Ok(())).unwrap(), 200);
         drop(pool);
         cleanup(&path);
@@ -889,10 +914,12 @@ mod tests {
         let pages = heap.page_chain_len(&pool).unwrap();
         assert!(pages >= 8, "应跨多页，实际 {pages} 页");
 
-        let count = heap.scan(&pool, |_, bytes| {
-            assert_eq!(bytes.len(), 900);
-            Ok(())
-        }).unwrap();
+        let count = heap
+            .scan(&pool, |_, bytes| {
+                assert_eq!(bytes.len(), 900);
+                Ok(())
+            })
+            .unwrap();
         assert_eq!(count, 40);
         drop(pool);
         cleanup(&path);
@@ -940,7 +967,10 @@ mod tests {
             rids.push(heap.insert(&pool, &row(i)).unwrap());
         }
         assert!(heap.delete(&pool, rids[3], 0).unwrap());
-        assert!(!heap.delete(&pool, rids[3], 0).unwrap(), "重复删除应返回 false");
+        assert!(
+            !heap.delete(&pool, rids[3], 0).unwrap(),
+            "重复删除应返回 false"
+        );
 
         let mut left = Vec::new();
         let count = heap
@@ -978,7 +1008,11 @@ mod tests {
         let pool = open_pool(&path, 8);
         let mut heap = TableHeap::create(&pool).unwrap();
 
-        let small = [0u8; 8].iter().copied().chain(*b"small").collect::<Vec<u8>>();
+        let small = [0u8; 8]
+            .iter()
+            .copied()
+            .chain(*b"small")
+            .collect::<Vec<u8>>();
         let rid = heap.insert(&pool, &small).unwrap();
         let big = filled(900, 0xAA);
         let new_rid = heap.update(&pool, rid, &big, 0).unwrap();
@@ -1127,7 +1161,10 @@ mod tests {
         }
         let txns = crate::txn::TxnManager::default();
         let vis = Snapshot::new(None, &txns);
-        assert_eq!(heap.count_visible(&pool, &vis).unwrap(), 200 - 200usize.div_ceil(7));
+        assert_eq!(
+            heap.count_visible(&pool, &vis).unwrap(),
+            200 - 200usize.div_ceil(7)
+        );
         drop(pool);
         cleanup(&path);
     }
@@ -1179,7 +1216,11 @@ mod tests {
         assert!(heap.update(&pool, rid, &too_big, 0).is_err());
 
         assert_eq!(heap.get(&pool, rid).unwrap().unwrap(), row(1));
-        assert_eq!(heap.scan(&pool, |_, _| Ok(())).unwrap(), 1, "原行不能被吞掉");
+        assert_eq!(
+            heap.scan(&pool, |_, _| Ok(())).unwrap(),
+            1,
+            "原行不能被吞掉"
+        );
         drop(pool);
         cleanup(&path);
     }
@@ -1241,7 +1282,10 @@ mod tests {
             let guard = pool.fetch(first).unwrap();
             guard.page_mut().set_next_page(first); // 人为造环
         }
-        assert!(heap.page_chain_len(&pool).is_err(), "page_chain_len 必须检测环");
+        assert!(
+            heap.page_chain_len(&pool).is_err(),
+            "page_chain_len 必须检测环"
+        );
         assert!(TableHeap::open(&pool, first).is_err(), "open 必须检测环");
         assert!(heap.scan(&pool, |_, _| Ok(())).is_err(), "scan 必须检测环");
         drop(pool);

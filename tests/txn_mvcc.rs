@@ -92,7 +92,8 @@ fn rollback_undoes_insert_update_and_delete() {
 
     // UPDATE 回滚（同时验证索引条目被换回来：name 不参与索引，走主键索引点查）
     db.execute("BEGIN").unwrap();
-    db.execute("UPDATE t SET name='A', v=11 WHERE id=1").unwrap();
+    db.execute("UPDATE t SET name='A', v=11 WHERE id=1")
+        .unwrap();
     assert_eq!(
         rows(&mut db, "SELECT name, v FROM t WHERE id = 1"),
         vec![vec![Value::Text("A".into()), Value::Int(11)]]
@@ -145,9 +146,7 @@ fn failed_statement_rolls_back_the_whole_transaction() {
     db.execute("INSERT INTO t VALUES (1)").unwrap();
 
     // 多行插入里第 2 行冲突：前一行也必须消失（语句级原子性）
-    let err = db
-        .execute("INSERT INTO t VALUES (2),(1),(3)")
-        .unwrap_err();
+    let err = db.execute("INSERT INTO t VALUES (2),(1),(3)").unwrap_err();
     assert!(matches!(err, DbError::AlreadyExists(_)), "{err:?}");
     assert_eq!(count(&mut db, "t"), 1, "失败语句不能留下半截数据");
 
@@ -156,10 +155,7 @@ fn failed_statement_rolls_back_the_whole_transaction() {
     db.execute("INSERT INTO t VALUES (5)").unwrap();
     assert!(db.execute("INSERT INTO t VALUES (5)").is_err());
     assert_eq!(count(&mut db, "t"), 1, "失败语句之前写入的行也要撤销");
-    assert!(
-        db.execute("COMMIT").is_err(),
-        "整事务已回滚，不能再提交"
-    );
+    assert!(db.execute("COMMIT").is_err(), "整事务已回滚，不能再提交");
 }
 
 #[test]
@@ -205,10 +201,7 @@ fn crash_with_open_transaction_leaves_nothing_behind() {
 
     let mut db = tmp.open_with_frames(16);
     assert_eq!(count(&mut db, "t"), 1, "未提交的事务在恢复时必须整体消失");
-    assert_eq!(
-        one(&mut db, "SELECT v FROM t WHERE id = 1"),
-        Value::Int(1)
-    );
+    assert_eq!(one(&mut db, "SELECT v FROM t WHERE id = 1"), Value::Int(1));
     // 崩溃点之后数据库仍然可写，且键空间是干净的
     db.execute("INSERT INTO t VALUES (100, -1)").unwrap();
     assert_eq!(count(&mut db, "t"), 2);
@@ -234,7 +227,11 @@ fn crash_after_partial_undo_still_converges() {
         let txn = db.db().current_txn().unwrap();
         let (handle, catalog) = db.parts_mut();
         let stats = undo::rollback_txn(handle.pool(), catalog, handle, txn).unwrap();
-        assert!(stats.rows >= n as usize, "应撤销至少 {n} 行，实际 {}", stats.rows);
+        assert!(
+            stats.rows >= n as usize,
+            "应撤销至少 {n} 行，实际 {}",
+            stats.rows
+        );
         db.db().pool().abandon();
     }
 
@@ -412,8 +409,7 @@ fn model_dump(model: &std::collections::BTreeMap<i64, String>) -> Vec<Vec<Value>
 fn randomized_transactions_match_the_model_across_crashes() {
     for seed in 0..48u64 {
         let tmp = TempDb::new(&format!("fuzz{seed}"));
-        let mut model: std::collections::BTreeMap<i64, String> =
-            std::collections::BTreeMap::new();
+        let mut model: std::collections::BTreeMap<i64, String> = std::collections::BTreeMap::new();
         {
             let mut db = tmp.open_with_frames(8);
             db.execute("CREATE TABLE t (id INT PRIMARY KEY, tag TEXT)")
@@ -498,7 +494,10 @@ fn randomized_transactions_match_the_model_across_crashes() {
                 Value::Int(v) => v,
                 _ => i64::MAX,
             });
-            assert_eq!(got, expected, "seed {seed}: 二级索引 tag={tag} 与模型不一致");
+            assert_eq!(
+                got, expected,
+                "seed {seed}: 二级索引 tag={tag} 与模型不一致"
+            );
         }
         for (id, tag) in &model {
             assert_eq!(
@@ -520,11 +519,13 @@ fn crash_during_create_table_leaves_no_orphan_table() {
         // 绕过 DDL 守卫，直接在一个未提交的事务里建表：这正是「CREATE TABLE
         // 写到一半掉电」时磁盘上的样子（catalog 行已写，COMMIT 没写）。
         db.db().begin().unwrap();
-        let schema = minidb::record::schema::Schema::new(vec![
-            minidb::record::schema::Column::new("id", minidb::record::schema::DataType::Int)
-                .primary_key(),
-        ])
-        .unwrap();
+        let schema =
+            minidb::record::schema::Schema::new(vec![minidb::record::schema::Column::new(
+                "id",
+                minidb::record::schema::DataType::Int,
+            )
+            .primary_key()])
+            .unwrap();
         let (handle, catalog) = db.parts_mut();
         catalog
             .create_table(handle.pool(), "ghost", schema)

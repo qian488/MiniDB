@@ -310,10 +310,7 @@ mod tests {
     #[test]
     fn and_or_truth_table_with_null() {
         // TRUE AND NULL = NULL；FALSE AND NULL = FALSE；TRUE OR NULL = TRUE
-        assert_eq!(
-            bin(BinOp::And, Value::Bool(true), Value::Null),
-            Value::Null
-        );
+        assert_eq!(bin(BinOp::And, Value::Bool(true), Value::Null), Value::Null);
         assert_eq!(
             bin(BinOp::And, Value::Bool(false), Value::Null),
             Value::Bool(false)

@@ -153,8 +153,7 @@ impl BTree {
             drop(guard);
             let leftmost = node::encode_internal(b"", node::MIN_RID, root)?;
             node::insert_entry_at(pool, self.index_id, new_root, 0, &leftmost)?;
-            let sep_entry =
-                node::encode_internal(&split.sep_key, split.sep_rid, split.right)?;
+            let sep_entry = node::encode_internal(&split.sep_key, split.sep_rid, split.right)?;
             node::insert_entry_at(pool, self.index_id, new_root, 1, &sep_entry)?;
             // 锚点必须在新根**两个子节点都就位之后**才改：在此之前新根不可达，
             // 崩溃只会留下一个孤儿页；反过来则会让树暂时少一半条目。
@@ -204,8 +203,7 @@ impl BTree {
             }
 
             let split = self.split_copy(pool, child)?;
-            let sep_entry =
-                node::encode_internal(&split.sep_key, split.sep_rid, split.right)?;
+            let sep_entry = node::encode_internal(&split.sep_key, split.sep_rid, split.right)?;
             // 当前节点的空间由「下降前的那次判断」保证：它要么是刚分裂过的根，
             // 要么进入它时 free_bytes >= NODE_RESERVE。
             node::insert_entry_at(pool, self.index_id, page_id, idx + 1, &sep_entry)?;
@@ -371,7 +369,13 @@ impl BTree {
     ///
     /// 回调拿到 `(&key, rid)`。页帧在回调前就被释放，回调里可以安全地访问其它页
     /// （例如回表读堆页）——这是 M5 执行器「边走索引回表」的前提。
-    pub fn scan<F>(&self, pool: &BufferPool, lower: Option<&[u8]>, upper: Option<&[u8]>, f: F) -> Result<usize>
+    pub fn scan<F>(
+        &self,
+        pool: &BufferPool,
+        lower: Option<&[u8]>,
+        upper: Option<&[u8]>,
+        f: F,
+    ) -> Result<usize>
     where
         F: FnMut(&[u8], Rid) -> Result<()>,
     {

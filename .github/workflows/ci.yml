@@ -1,0 +1,90 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  CARGO_INCREMENTAL: "0"
+  RUSTFLAGS: "-C debuginfo=0"
+
+jobs:
+  # 主力：编译 + 全量测试 + clippy + 格式检查。
+  # 这四条就是「这个仓库现在还是不是绿的」的全部答案。
+  check:
+    name: build · test · lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Rust 工具链
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+
+      - name: 缓存 cargo 产物
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
+
+      - name: cargo fmt --check
+        run: cargo fmt --all -- --check
+
+      - name: cargo clippy（-D warnings）
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: cargo build
+        run: cargo build --all-targets
+
+      - name: cargo test
+        run: cargo test --all-targets
+
+      - name: 冒烟：CLI 跑通建表与查询
+        run: |
+          printf "CREATE TABLE t (id INT PRIMARY KEY, v TEXT);\n\
+                  INSERT INTO t VALUES (1, 'hello');\n\
+                  SELECT * FROM t WHERE id = 1;\n\
+                  exit\n" \
+            | cargo run --quiet -- /tmp/minidb_ci.db
+
+  # 差分对拍：需要 python3 + sqlite3 模块。
+  # Ubuntu runner 自带 python3，sqlite3 模块也预装；这里显式装一次以防镜像变化。
+  diff:
+    name: 与 SQLite 差分对拍
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: 安装 Rust 工具链
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: 确认 sqlite3 可用
+        run: python3 -c "import sqlite3; print(sqlite3.sqlite_version)"
+      - name: cargo test --test sqlite_diff
+        run: cargo test --test sqlite_diff -- --nocapture
+
+  # 慢验收：100 万行 × 200 次随机崩溃，release 下约 6 分钟。
+  # 放 nightly（每周跑一次）而不是每次 push——它验的是持久性，不是改一行会不会崩。
+  slow:
+    name: 慢验收（百万行 × 200 崩溃）
+    runs-on: ubuntu-latest
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    steps:
+      - uses: actions/checkout@v4
+      - name: 安装 Rust 工具链
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: 百万行持久性验收
+        run: cargo test --release --test durability_1m -- --ignored --nocapture
+
+  # 每天跑一次慢验收：schedule 只在默认分支的定时触发里生效。
+  schedule:
+    - cron: "17 4 * * 1"

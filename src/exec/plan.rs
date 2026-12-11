@@ -44,10 +44,20 @@ impl IndexRange {
             .map(|t| format!("{} = {}", t.column, t.value))
             .collect();
         if let Some((t, inc)) = &self.lower {
-            parts.push(format!("{} >{} {}", t.column, if *inc { "=" } else { "" }, t.value));
+            parts.push(format!(
+                "{} >{} {}",
+                t.column,
+                if *inc { "=" } else { "" },
+                t.value
+            ));
         }
         if let Some((t, inc)) = &self.upper {
-            parts.push(format!("{} <{} {}", t.column, if *inc { "=" } else { "" }, t.value));
+            parts.push(format!(
+                "{} <{} {}",
+                t.column,
+                if *inc { "=" } else { "" },
+                t.value
+            ));
         }
         parts.join(" AND ")
     }
@@ -281,7 +291,10 @@ impl Plan {
                 format!("Insert INTO {table}  [{} row(s)]", rows.len())
             }
             Plan::Update {
-                table, input, assigns, ..
+                table,
+                input,
+                assigns,
+                ..
             } => {
                 let sets: Vec<String> = assigns
                     .iter()

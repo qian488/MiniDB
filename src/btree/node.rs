@@ -260,12 +260,7 @@ pub fn append_entry(pool: &BufferPool, index_id: i64, page_id: u32, entry: &[u8]
 /// 日志里带上被删条目的**字节**（`entry`）：redo 只用 `pos`，但 undo 需要知道
 /// 「删掉的是哪个 (key, RID)」才能把它插回去。位置在 undo 时早就失效了——
 /// 后续的插入/分裂会让同一个位置变成别的条目——所以只有内容是可用的线索。
-pub fn remove_entry_at(
-    pool: &BufferPool,
-    index_id: i64,
-    page_id: u32,
-    pos: u16,
-) -> Result<()> {
+pub fn remove_entry_at(pool: &BufferPool, index_id: i64, page_id: u32, pos: u16) -> Result<()> {
     let entry = {
         let guard = pool.fetch(page_id)?;
         let page = guard.page();
@@ -377,16 +372,29 @@ mod tests {
             let e = encode_entry(*key, rid(1, i as u16)).unwrap();
             page.insert_record_at(i as u16, &e).unwrap();
         }
-        assert_eq!(leaf_lower_bound(&page, &encode_entry(b"a", rid(1, 0)).unwrap()).unwrap().0, 0);
-        let (pos, exact) = leaf_lower_bound(&page, &encode_entry(b"d", rid(1, 0)).unwrap()).unwrap();
+        assert_eq!(
+            leaf_lower_bound(&page, &encode_entry(b"a", rid(1, 0)).unwrap())
+                .unwrap()
+                .0,
+            0
+        );
+        let (pos, exact) =
+            leaf_lower_bound(&page, &encode_entry(b"d", rid(1, 0)).unwrap()).unwrap();
         assert_eq!((pos, exact), (2, false));
-        let (pos, exact) = leaf_lower_bound(&page, &encode_entry(b"e", rid(1, 2)).unwrap()).unwrap();
+        let (pos, exact) =
+            leaf_lower_bound(&page, &encode_entry(b"e", rid(1, 2)).unwrap()).unwrap();
         assert_eq!((pos, exact), (2, true));
 
         let mut internal = Page::new(PageType::BtreeInternal);
-        internal.insert_record_at(0, &encode_internal(b"", MIN_RID, 10).unwrap()).unwrap();
-        internal.insert_record_at(1, &encode_internal(b"c", rid(1, 0), 20).unwrap()).unwrap();
-        internal.insert_record_at(2, &encode_internal(b"f", rid(1, 0), 30).unwrap()).unwrap();
+        internal
+            .insert_record_at(0, &encode_internal(b"", MIN_RID, 10).unwrap())
+            .unwrap();
+        internal
+            .insert_record_at(1, &encode_internal(b"c", rid(1, 0), 20).unwrap())
+            .unwrap();
+        internal
+            .insert_record_at(2, &encode_internal(b"f", rid(1, 0), 30).unwrap())
+            .unwrap();
 
         // 用 (key, MIN_RID) 探测 = 「这个 key 的最早一条可能在哪」。
         // 分隔键是 (c, rid(1,0))，比 (c, MIN) 大，所以 key=c 的探测要落到左子节点。
@@ -408,15 +416,29 @@ mod tests {
             page.insert_record_at(i as u16, &encode_entry(*key, rid(1, 0)).unwrap())
                 .unwrap();
         }
-        page.insert_record_at(1, &encode_entry(b"c", rid(1, 0)).unwrap()).unwrap();
+        page.insert_record_at(1, &encode_entry(b"c", rid(1, 0)).unwrap())
+            .unwrap();
         let keys: Vec<Vec<u8>> = (0..page.slot_count())
-            .map(|i| decode_entry(page.get_record(i).unwrap()).unwrap().0.to_vec())
+            .map(|i| {
+                decode_entry(page.get_record(i).unwrap())
+                    .unwrap()
+                    .0
+                    .to_vec()
+            })
             .collect();
-        assert_eq!(keys, vec![b"b".to_vec(), b"c".to_vec(), b"d".to_vec(), b"f".to_vec()]);
+        assert_eq!(
+            keys,
+            vec![b"b".to_vec(), b"c".to_vec(), b"d".to_vec(), b"f".to_vec()]
+        );
 
         page.remove_record_at(1).unwrap();
         let keys: Vec<Vec<u8>> = (0..page.slot_count())
-            .map(|i| decode_entry(page.get_record(i).unwrap()).unwrap().0.to_vec())
+            .map(|i| {
+                decode_entry(page.get_record(i).unwrap())
+                    .unwrap()
+                    .0
+                    .to_vec()
+            })
             .collect();
         assert_eq!(keys, vec![b"b".to_vec(), b"d".to_vec(), b"f".to_vec()]);
         // 删除后必须回收空间，否则页会提前「满」（3 条 9B 条目 + 3 个 8B 槽 = 51B）

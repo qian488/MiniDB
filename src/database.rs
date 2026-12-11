@@ -31,11 +31,7 @@ impl Database {
         Self::open_with(path, DEFAULT_BUFFER_FRAMES, true)
     }
 
-    pub fn open_with(
-        path: impl AsRef<Path>,
-        frames: usize,
-        sync_on_commit: bool,
-    ) -> Result<Self> {
+    pub fn open_with(path: impl AsRef<Path>, frames: usize, sync_on_commit: bool) -> Result<Self> {
         let db = Db::open_with_sync(path, frames, sync_on_commit)?;
         let mut catalog = Catalog::open(db.pool())?;
 
@@ -265,7 +261,10 @@ fn render_row(cells: &[String], widths: &[usize]) -> String {
     let mut parts = Vec::with_capacity(cells.len());
     for (i, cell) in cells.iter().enumerate() {
         let w = widths.get(i).copied().unwrap_or_else(|| disp_width(cell));
-        parts.push(format!("{cell}{}", " ".repeat(w.saturating_sub(disp_width(cell)))));
+        parts.push(format!(
+            "{cell}{}",
+            " ".repeat(w.saturating_sub(disp_width(cell)))
+        ));
     }
     parts.join(" | ")
 }
@@ -346,7 +345,9 @@ mod tests {
         let path = temp_path("partial");
         let mut db = Database::open(&path).unwrap();
         let err = db
-            .execute("create table t (id int); insert into t values (1); insert into nope values (1);")
+            .execute(
+                "create table t (id int); insert into t values (1); insert into nope values (1);",
+            )
             .unwrap_err();
         assert!(matches!(err, DbError::NotFound(_)));
         let rows = db.execute("select count(*) from t").unwrap();

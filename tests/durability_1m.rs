@@ -33,11 +33,8 @@ fn temp_dir(tag: &str) -> PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "minidb_1m_{tag}_{}_{}",
-        std::process::id(),
-        nanos
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("minidb_1m_{tag}_{}_{}", std::process::id(), nanos));
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
@@ -165,7 +162,10 @@ fn one_million_rows_survive_two_hundred_crashes() {
             verify_all_pages(&db);
             let via_index = one_int(&mut db, "SELECT COUNT(*) FROM t WHERE a >= 0 AND a < 500");
             let via_scan = rows(&mut db, "SELECT id FROM t WHERE a >= 0 AND a < 500").len();
-            assert_eq!(via_index as usize, via_scan, "第 {round} 轮：索引与全表扫描不一致");
+            assert_eq!(
+                via_index as usize, via_scan,
+                "第 {round} 轮：索引与全表扫描不一致"
+            );
             eprintln!(
                 "第 {round} 轮：{} 行，崩溃+重开平均 {:.2}s",
                 total,

@@ -99,7 +99,11 @@ fn setup(tag: &str) -> (TempDb, Database) {
 fn equality_prefix_restricts_to_one_block() {
     let (_tmp, mut db) = setup("prefix");
     let sql = "SELECT id FROM t WHERE a = 2";
-    assert!(explain(&mut db, sql).contains("IndexScan t_ab"), "{}", explain(&mut db, sql));
+    assert!(
+        explain(&mut db, sql).contains("IndexScan t_ab"),
+        "{}",
+        explain(&mut db, sql)
+    );
     // a=2 的 5 行
     let got = ids(&mut db, sql);
     let want: Vec<i64> = (10..15).collect();
@@ -126,7 +130,10 @@ fn range_after_the_prefix_skips_the_boundary_block() {
     );
     // 双侧都收紧
     assert_eq!(
-        ids(&mut db, "SELECT id FROM t WHERE a = 1 AND b >= 1 AND b <= 3"),
+        ids(
+            &mut db,
+            "SELECT id FROM t WHERE a = 1 AND b >= 1 AND b <= 3"
+        ),
         vec![6, 7, 8]
     );
 }
@@ -146,14 +153,22 @@ fn empty_range_returns_nothing_instead_of_everything() {
 fn range_on_the_first_column_needs_no_equality_prefix() {
     let (_tmp, mut db) = setup("first");
     let sql = "SELECT id FROM t WHERE a >= 3";
-    assert!(explain(&mut db, sql).contains("IndexScan t_ab"), "{}", explain(&mut db, sql));
+    assert!(
+        explain(&mut db, sql).contains("IndexScan t_ab"),
+        "{}",
+        explain(&mut db, sql)
+    );
     let got = ids(&mut db, sql);
     let want: Vec<i64> = (15..25).chain([102]).collect();
     assert_eq!(got, want);
 
     // 第二列单独给范围就用不上索引了（最左前缀约束）
     let sql = "SELECT id FROM t WHERE b = 3";
-    assert!(explain(&mut db, sql).contains("SeqScan t"), "{}", explain(&mut db, sql));
+    assert!(
+        explain(&mut db, sql).contains("SeqScan t"),
+        "{}",
+        explain(&mut db, sql)
+    );
     assert_eq!(ids(&mut db, sql), vec![3, 8, 13, 18, 23]);
 }
 
@@ -185,7 +200,10 @@ fn text_prefixes_do_not_swallow_longer_strings() {
 
     assert_eq!(ids(&mut db, "SELECT id FROM s WHERE name = 'ab'"), vec![2]);
     assert_eq!(
-        ids(&mut db, "SELECT id FROM s WHERE name >= 'ab' AND name < 'b'"),
+        ids(
+            &mut db,
+            "SELECT id FROM s WHERE name >= 'ab' AND name < 'b'"
+        ),
         vec![2, 3]
     );
     assert_eq!(
@@ -208,7 +226,10 @@ fn real_column_accepts_int_literals_in_the_index_range() {
     // INT 字面量必须先转成 REAL 才能和索引里的键编码对上，否则会静默返回 0 行
     assert_eq!(ids(&mut db, "SELECT id FROM r WHERE score = 2"), vec![2]);
     assert_eq!(ids(&mut db, "SELECT id FROM r WHERE score > 2"), vec![3]);
-    assert_eq!(ids(&mut db, "SELECT id FROM r WHERE score <= 2"), vec![1, 2]);
+    assert_eq!(
+        ids(&mut db, "SELECT id FROM r WHERE score <= 2"),
+        vec![1, 2]
+    );
 }
 
 #[test]
@@ -224,7 +245,11 @@ fn null_never_drives_an_index_lookup() {
     let sql = "SELECT id FROM n WHERE a = NULL";
     // `= NULL` 恒为 UNKNOWN：既不能返回 NULL 行，也不该白跑一次索引定位
     assert!(ids(&mut db, sql).is_empty());
-    assert!(explain(&mut db, sql).contains("SeqScan n"), "{}", explain(&mut db, sql));
+    assert!(
+        explain(&mut db, sql).contains("SeqScan n"),
+        "{}",
+        explain(&mut db, sql)
+    );
     // IS NULL 走全表扫描但结果正确
     assert_eq!(ids(&mut db, "SELECT id FROM n WHERE a IS NULL"), vec![2]);
 }
@@ -234,7 +259,10 @@ fn dml_uses_the_same_range_scan() {
     let (_tmp, mut db) = setup("dml");
     db.execute("UPDATE t SET b = 99 WHERE a = 4 AND b >= 3")
         .unwrap();
-    assert_eq!(ids(&mut db, "SELECT id FROM t WHERE b = 99"), vec![23, 24, 102]);
+    assert_eq!(
+        ids(&mut db, "SELECT id FROM t WHERE b = 99"),
+        vec![23, 24, 102]
+    );
     db.execute("DELETE FROM t WHERE a = 0 AND b < 2").unwrap();
     assert!(ids(&mut db, "SELECT id FROM t WHERE a = 0 AND b < 2").is_empty());
     // 删完之后索引区间仍然自洽
@@ -303,11 +331,14 @@ impl Shape {
         };
         match self {
             Shape::Eq(a) => format!("a = {a}"),
-            Shape::Range(lo, hi) => [lo.map(|b| term("a", b, true)), hi.map(|b| term("a", b, false))]
-                .into_iter()
-                .flatten()
-                .collect::<Vec<_>>()
-                .join(" AND "),
+            Shape::Range(lo, hi) => [
+                lo.map(|b| term("a", b, true)),
+                hi.map(|b| term("a", b, false)),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" AND "),
             Shape::PairEq(a, b) => format!("a = {a} AND b = {b}"),
             Shape::PairRange(a, lo, hi) => {
                 let mut parts = vec![format!("a = {a}")];
@@ -325,7 +356,11 @@ impl Shape {
     fn matches(&self, a: i64, b: i64) -> bool {
         let cmp = |v: i64, (bound, inc): (i64, bool), lower: bool| {
             if lower {
-                if inc { v >= bound } else { v > bound }
+                if inc {
+                    v >= bound
+                } else {
+                    v > bound
+                }
             } else if inc {
                 v <= bound
             } else {
@@ -335,7 +370,8 @@ impl Shape {
         match self {
             Shape::Eq(x) => a == *x,
             Shape::Range(lo, hi) => {
-                lo.map(|l| cmp(a, l, true)).unwrap_or(true) && hi.map(|h| cmp(a, h, false)).unwrap_or(true)
+                lo.map(|l| cmp(a, l, true)).unwrap_or(true)
+                    && hi.map(|h| cmp(a, h, false)).unwrap_or(true)
             }
             Shape::PairEq(x, y) => a == *x && b == *y,
             Shape::PairRange(x, lo, hi) => {
@@ -419,6 +455,9 @@ fn randomized_ranges_match_an_in_memory_oracle() {
 
         // 区间形状都落在最左前缀上，应当全部走索引
         let text = explain(&mut db, &sql);
-        assert!(text.contains("IndexScan t_ab"), "round {round}: {sql}\n{text}");
+        assert!(
+            text.contains("IndexScan t_ab"),
+            "round {round}: {sql}\n{text}"
+        );
     }
 }

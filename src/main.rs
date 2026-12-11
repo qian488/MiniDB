@@ -132,9 +132,9 @@ fn print_help() {
          \x20 MINIDB_BUFFER_FRAMES   buffer pool 帧数（默认 256，最少 8）\n\
          \x20 MINIDB_SYNC            设为 0 关闭提交时 fsync（仅限测试）\n\
          \n\
-         当前进度: M0–M10（页/文件层、buffer pool、堆表、WAL 与 redo 恢复、B+Tree、SQL 前端、\n\
+         当前进度: M0–M11（页/文件层、buffer pool、堆表、WAL 与 redo 恢复、B+Tree、SQL 前端、\n\
          事务与 MVCC/undo、最左前缀与范围索引扫描、流式扫描与 LIMIT/COUNT 早停、\n\
-         VACUUM 物理回收、投影裁剪、WAL 检查点回收与整库排他锁）。\n\
+         VACUUM 物理回收、投影裁剪、WAL 检查点回收与整库排他锁、README 与 CI）。\n\
          事务语义: 任何语句失败都会整事务回滚（Postgres 语义）；ROLLBACK 真正撤销写入；\n\
          未提交的事务在崩溃或退出后自动丢弃；DDL 不能在显式事务里执行。"
     );

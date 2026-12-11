@@ -217,7 +217,11 @@ mod tests {
             vec![Value::Int(0), Value::Int(9)],
         ]);
         for k in &inside_keys {
-            assert!(inside(&b, k), "应命中: {:?}", crate::btree::key::decode_columns(k, 2));
+            assert!(
+                inside(&b, k),
+                "应命中: {:?}",
+                crate::btree::key::decode_columns(k, 2)
+            );
         }
         for k in &outside {
             assert!(!inside(&b, k), "不应命中");
@@ -242,7 +246,11 @@ mod tests {
 
     #[test]
     fn negative_numbers_keep_numeric_order() {
-        let b = bounds_of(&[], Some((Value::Int(-10), true)), Some((Value::Int(0), false)));
+        let b = bounds_of(
+            &[],
+            Some((Value::Int(-10), true)),
+            Some((Value::Int(0), false)),
+        );
         for v in [-10i64, -9, -1] {
             assert!(inside(&b, &encode_key(&[Value::Int(v)])), "{v} 应命中");
         }

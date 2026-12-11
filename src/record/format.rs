@@ -250,8 +250,8 @@ impl Tuple {
                         return Err(corrupt("TEXT 长度超过上限"));
                     }
                     let raw = cur.take(len)?;
-                    let s = std::str::from_utf8(raw)
-                        .map_err(|_| corrupt("TEXT 不是合法的 UTF-8"))?;
+                    let s =
+                        std::str::from_utf8(raw).map_err(|_| corrupt("TEXT 不是合法的 UTF-8"))?;
                     Value::Text(s.to_string())
                 }
             };
@@ -690,11 +690,15 @@ mod tests {
         let s = schema();
         let mut state: u64 = 0x1234_5678_9ABC_DEF0;
         for _ in 0..3000 {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             let len = (state >> 33) as usize % 200;
             let mut bytes = vec![0u8; len];
             for b in bytes.iter_mut() {
-                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
                 *b = (state >> 40) as u8;
             }
             // 只要求「不 panic」，返回 Ok 或 Err 都可以

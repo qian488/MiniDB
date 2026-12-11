@@ -140,10 +140,8 @@ fn main() {
     {
         let path = temp_path();
         let mut w = Database::open_with(&path, 1024, false).unwrap();
-        w.execute(
-            "CREATE TABLE wide (id INT PRIMARY KEY, a TEXT, b TEXT, c TEXT, d TEXT, e TEXT)",
-        )
-        .unwrap();
+        w.execute("CREATE TABLE wide (id INT PRIMARY KEY, a TEXT, b TEXT, c TEXT, d TEXT, e TEXT)")
+            .unwrap();
         let cell = "z".repeat(150);
         w.execute("BEGIN").unwrap();
         for start in (0..20_000).step_by(200) {
@@ -259,7 +257,11 @@ fn report(name: &str, value: f64, unit: &str, floor: Option<(f64, bool)>) {
     let verdict = match floor {
         None => String::new(),
         Some((limit, higher_better)) => {
-            let ok = if higher_better { value >= limit } else { value <= limit };
+            let ok = if higher_better {
+                value >= limit
+            } else {
+                value <= limit
+            };
             let want = if higher_better {
                 format!("≥ {limit:.0} {unit}")
             } else {

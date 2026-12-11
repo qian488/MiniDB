@@ -33,7 +33,8 @@ impl Rng {
     }
 }
 
-const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_ ,()*;'=<>+-/.!\n\t";
+const ALPHABET: &[u8] =
+    b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_ ,()*;'=<>+-/.!\n\t";
 
 const CORPUS: &[&str] = &[
     "SELECT * FROM t",

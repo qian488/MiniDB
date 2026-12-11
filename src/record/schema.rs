@@ -158,10 +158,7 @@ mod tests {
             Column::new("ID", DataType::Int),
             Column::new("id", DataType::Int),
         ];
-        assert!(matches!(
-            Schema::new(cols),
-            Err(DbError::AlreadyExists(_))
-        ));
+        assert!(matches!(Schema::new(cols), Err(DbError::AlreadyExists(_))));
     }
 
     #[test]

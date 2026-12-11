@@ -94,6 +94,20 @@ pub struct TableMeta {
     pub next_row_id: i64,
 }
 
+/// 加载索引时按 `index_id` 聚合的中间态（一个索引在系统表里是「一行一列」）。
+///
+/// 系统表 `__mini_indexes` 每行只存**一列**，一个多列索引要靠 `(index_id, seq)`
+/// 拼回来。这个结构就是那个拼接过程的草稿。
+struct IndexAccum {
+    table_id: i64,
+    name: String,
+    unique: bool,
+    /// 索引 B+Tree 的根页。
+    anchor: u32,
+    /// `(seq, col_idx)`：序号 + 列号，加载时按 seq 排序。
+    cols: Vec<(i64, i64)>,
+}
+
 #[derive(Clone, Debug)]
 pub struct IndexMeta {
     pub index_id: i64,
@@ -287,8 +301,7 @@ impl Catalog {
                 _ => return Err(bad("系统列的 name 不是 TEXT")),
             };
             let ty_tag = as_int(t.values.get(3), "ty")? as u8;
-            let ty = DataType::from_tag(ty_tag)
-                .ok_or_else(|| bad("系统列的类型标签非法"))?;
+            let ty = DataType::from_tag(ty_tag).ok_or_else(|| bad("系统列的类型标签非法"))?;
             let not_null = as_int(t.values.get(4), "not_null")? != 0;
             let is_pk = as_int(t.values.get(5), "is_pk")? != 0;
             let mut col = Column::new(name, ty);
@@ -330,7 +343,7 @@ impl Catalog {
 
         // 2) 索引（一列一行，按 seq 排序后拼成列列表）
         let idx_schema = sys_indexes_schema();
-        let mut acc: HashMap<i64, (i64, String, bool, u32, Vec<(i64, i64)>)> = HashMap::new();
+        let mut acc: HashMap<i64, IndexAccum> = HashMap::new();
         self.sys_indexes.scan(pool, |_rid, bytes| {
             let t = Tuple::decode(&idx_schema, bytes)?;
             let index_id = as_int(t.values.first(), "index_id")?;
@@ -343,24 +356,35 @@ impl Catalog {
             let col_idx = as_int(t.values.get(4), "col_idx")?;
             let unique = as_int(t.values.get(5), "is_unique")? != 0;
             let anchor = as_int(t.values.get(6), "root_page")? as u32;
-            let e = acc
-                .entry(index_id)
-                .or_insert((table_id, name, unique, anchor, Vec::new()));
-            e.4.push((seq, col_idx));
+            let e = acc.entry(index_id).or_insert_with(|| IndexAccum {
+                table_id,
+                name,
+                unique,
+                anchor,
+                cols: Vec::new(),
+            });
+            e.cols.push((seq, col_idx));
             Ok(())
         })?;
 
         let mut loaded: Vec<IndexMeta> = Vec::new();
-        for (index_id, (table_id, name, unique, anchor_page, mut cols)) in acc {
+        for (index_id, acc) in acc {
+            let IndexAccum {
+                table_id,
+                name,
+                unique,
+                anchor: anchor_page,
+                mut cols,
+            } = acc;
             cols.sort_by_key(|(seq, _)| *seq);
-            let table = self
-                .tables
-                .iter()
-                .find(|t| t.table_id == table_id)
-                .ok_or(DbError::Corruption {
-                    page_id: 0,
-                    reason: "索引指向不存在的表",
-                })?;
+            let table =
+                self.tables
+                    .iter()
+                    .find(|t| t.table_id == table_id)
+                    .ok_or(DbError::Corruption {
+                        page_id: 0,
+                        reason: "索引指向不存在的表",
+                    })?;
             let mut columns = Vec::with_capacity(cols.len());
             for (_, col_idx) in cols {
                 if col_idx < 0 || col_idx as usize >= table.schema.len() {
@@ -653,7 +677,8 @@ enum SysTable {
     Tables,
     Columns,
     Indexes,
-}impl SysTable {
+}
+impl SysTable {
     fn schema(self) -> Schema {
         match self {
             SysTable::Tables => sys_tables_schema(),
@@ -674,10 +699,7 @@ fn as_int(v: Option<&Value>, field: &str) -> Result<i64> {
 }
 
 fn bad(reason: &'static str) -> DbError {
-    DbError::Corruption {
-        page_id: 0,
-        reason,
-    }
+    DbError::Corruption { page_id: 0, reason }
 }
 
 /// `DbError::Corruption.reason` 是 `&'static str`，而字段名是运行时拼出来的。
@@ -750,7 +772,8 @@ mod tests {
             {
                 let mut cat = Catalog::open(pool).unwrap();
                 let id = cat.create_table(pool, "users", sample_schema()).unwrap();
-                cat.create_index(pool, "idx_name", id, vec![1], false).unwrap();
+                cat.create_index(pool, "idx_name", id, vec![1], false)
+                    .unwrap();
                 // 建索引时用的列号必须落在 schema 内
                 assert!(cat.create_index(pool, "bad", id, vec![9], false).is_err());
                 // 重名表/重名索引都要拒绝

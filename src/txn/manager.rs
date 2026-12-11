@@ -116,10 +116,7 @@ impl<'a> Snapshot<'a> {
             return false;
         }
         // 别人还没提交的删除：行对我仍然可见（单写者下不会发生，留作防御）
-        !matches!(
-            self.txns.status(xmax, self.active),
-            TxnStatus::Committed
-        )
+        !matches!(self.txns.status(xmax, self.active), TxnStatus::Committed)
     }
 
     /// 便捷版：直接判断一段行字节是否可见（长度不够按不可见处理）。

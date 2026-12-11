@@ -17,7 +17,9 @@ use crate::exec::expr::{self, Expr};
 use crate::exec::plan::{IndexRange, KeyTerm, Node, Plan};
 use crate::record::format::Value;
 use crate::record::schema::{Column, DataType, Schema};
-use crate::sql::ast::{self, BinOp, Expr as AstExpr, FromItem, Select, SelectItems, Stmt, TableRef};
+use crate::sql::ast::{
+    self, BinOp, Expr as AstExpr, FromItem, Select, SelectItems, Stmt, TableRef,
+};
 
 impl TableBind {
     /// EXPLAIN 里显示成 `emp e`（有别名时）或 `emp`。
@@ -248,10 +250,7 @@ impl<'a> Binder<'a> {
         }
 
         // 4) 按书写顺序左深连接
-        let mut node = scans
-            .into_iter()
-            .next()
-            .unwrap_or(Node::SingleRow);
+        let mut node = scans.into_iter().next().unwrap_or(Node::SingleRow);
         for (i, j) in joins.into_iter().enumerate() {
             // joins[i] 的右表是 tables[i + 1]；该表的谓词已在第 2 步下推
             let rb = &tables[i + 1];
@@ -302,9 +301,23 @@ impl<'a> Binder<'a> {
                     .cols
                     .iter()
                     .enumerate()
-                    .map(|(i, c)| (Expr::Column { idx: i, name: c.name.clone() }, c.name.clone()))
+                    .map(|(i, c)| {
+                        (
+                            Expr::Column {
+                                idx: i,
+                                name: c.name.clone(),
+                            },
+                            c.name.clone(),
+                        )
+                    })
                     .collect();
-                (Node::Project { input: Box::new(node), items }, labels(&scope))
+                (
+                    Node::Project {
+                        input: Box::new(node),
+                        items,
+                    },
+                    labels(&scope),
+                )
             }
             SelectItems::List(list) => {
                 let agg = list.iter().find(|i| is_count(&i.expr));
@@ -324,10 +337,7 @@ impl<'a> Binder<'a> {
                         }
                         _ => return Err(DbError::Internal("聚合识别不一致")),
                     };
-                    let label = item
-                        .alias
-                        .clone()
-                        .unwrap_or_else(|| "count".to_string());
+                    let label = item.alias.clone().unwrap_or_else(|| "count".to_string());
                     let node = Node::Project {
                         input: Box::new(Node::Count {
                             input: Box::new(node),
@@ -363,7 +373,13 @@ impl<'a> Binder<'a> {
                         items.push((b.expr, name.clone()));
                         names.push(name);
                     }
-                    (Node::Project { input: Box::new(node), items }, names)
+                    (
+                        Node::Project {
+                            input: Box::new(node),
+                            items,
+                        },
+                        names,
+                    )
                 }
             }
         };
@@ -526,7 +542,10 @@ impl<'a> Binder<'a> {
             if !range.is_usable() {
                 continue;
             }
-            let key = (range.eq.len(), range.lower.is_some() || range.upper.is_some());
+            let key = (
+                range.eq.len(),
+                range.lower.is_some() || range.upper.is_some(),
+            );
             let better = match best {
                 None => true,
                 Some((_, eq_len, has_range)) => key > (eq_len, has_range),
@@ -542,11 +561,16 @@ impl<'a> Binder<'a> {
         let filter = if preds.is_empty() {
             None
         } else {
-            Some(preds.into_iter().reduce(|a, b| Expr::Binary {
-                op: BinOp::And,
-                left: Box::new(a),
-                right: Box::new(b),
-            }).expect("非空"))
+            Some(
+                preds
+                    .into_iter()
+                    .reduce(|a, b| Expr::Binary {
+                        op: BinOp::And,
+                        left: Box::new(a),
+                        right: Box::new(b),
+                    })
+                    .expect("非空"),
+            )
         };
 
         if let (Some(pos), Some(range)) = (best_pos, best_range) {
@@ -600,7 +624,15 @@ impl<'a> Binder<'a> {
         let (lo, hi) = const_range(preds, t.start + c);
         let column = meta.schema.columns()[c].name.clone();
         let term = |v: Value, inc: bool| {
-            coerce_to(v, ty).map(|v| (KeyTerm { column: column.clone(), value: Expr::Const(v) }, inc))
+            coerce_to(v, ty).map(|v| {
+                (
+                    KeyTerm {
+                        column: column.clone(),
+                        value: Expr::Const(v),
+                    },
+                    inc,
+                )
+            })
         };
         range.lower = lo.and_then(|(v, inc)| term(v, inc));
         range.upper = hi.and_then(|(v, inc)| term(v, inc));
@@ -666,7 +698,11 @@ impl<'a> Binder<'a> {
                     }
                     other => other,
                 })?;
-                check_assignable(&b, meta.schema.columns()[*col_idx].ty, &meta.schema.columns()[*col_idx].name)?;
+                check_assignable(
+                    &b,
+                    meta.schema.columns()[*col_idx].ty,
+                    &meta.schema.columns()[*col_idx].name,
+                )?;
                 values[*col_idx] = b.expr;
             }
             bound_rows.push(values);
@@ -799,17 +835,23 @@ impl<'a> Binder<'a> {
                                 got: ty.name(),
                             });
                         }
-                        Ok(fold(Expr::Unary {
-                            op: *op,
-                            expr: Box::new(b.expr),
-                        }, Some(ty)))
+                        Ok(fold(
+                            Expr::Unary {
+                                op: *op,
+                                expr: Box::new(b.expr),
+                            },
+                            Some(ty),
+                        ))
                     }
                     ast::UnaryOp::Not => {
                         require_bool(&b, "NOT")?;
-                        Ok(fold(Expr::Unary {
-                            op: *op,
-                            expr: Box::new(b.expr),
-                        }, Some(DataType::Bool)))
+                        Ok(fold(
+                            Expr::Unary {
+                                op: *op,
+                                expr: Box::new(b.expr),
+                            },
+                            Some(DataType::Bool),
+                        ))
                     }
                 }
             }
@@ -830,7 +872,11 @@ impl<'a> Binder<'a> {
                         if !expr::is_numeric(lt) || !expr::is_numeric(rt) {
                             return Err(DbError::TypeMismatch {
                                 expected: "数值",
-                                got: if expr::is_numeric(lt) { rt.name() } else { lt.name() },
+                                got: if expr::is_numeric(lt) {
+                                    rt.name()
+                                } else {
+                                    lt.name()
+                                },
                             });
                         }
                         Some(if lt == DataType::Int && rt == DataType::Int {
@@ -1104,6 +1150,52 @@ fn alias_binding(e: &AstExpr, items: &SelectItems, scope: &Scope) -> Option<Expr
     None
 }
 
+/// 沿「扫描之上只允许 Filter/Sort」的链路收集列引用，返回被扫的表 id。
+///
+/// 返回 `None` 表示链路上有 JOIN、聚合或别的算子——这类形状不做投影裁剪。
+fn chain_columns(node: &Node, out: &mut Vec<u16>) -> Option<i64> {
+    match node {
+        Node::SeqScan {
+            table_id, filter, ..
+        } => {
+            if let Some(f) = filter {
+                walk_columns(f, &mut |i| out.push(i as u16));
+            }
+            Some(*table_id)
+        }
+        Node::IndexScan {
+            table_id, filter, ..
+        } => {
+            if let Some(f) = filter {
+                walk_columns(f, &mut |i| out.push(i as u16));
+            }
+            Some(*table_id)
+        }
+        Node::Filter { input, pred } => {
+            walk_columns(pred, &mut |i| out.push(i as u16));
+            chain_columns(input, out)
+        }
+        Node::Sort { input, keys } => {
+            for (e, _) in keys {
+                walk_columns(e, &mut |i| out.push(i as u16));
+            }
+            chain_columns(input, out)
+        }
+        _ => None,
+    }
+}
+
+fn set_projection(node: &mut Node, cols: &[u16]) {
+    match node {
+        Node::SeqScan { projection, .. } | Node::IndexScan { projection, .. } => {
+            *projection = Some(cols.to_vec());
+        }
+        Node::Filter { input, .. } => set_projection(input, cols),
+        Node::Sort { input, .. } => set_projection(input, cols),
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1149,7 +1241,8 @@ mod tests {
         ])
         .unwrap();
         let id = cat.create_table(pool, "users", schema).unwrap();
-        cat.create_index(pool, "idx_name", id, vec![1], false).unwrap();
+        cat.create_index(pool, "idx_name", id, vec![1], false)
+            .unwrap();
         id
     }
 
@@ -1179,9 +1272,12 @@ mod tests {
             .unwrap();
             cat.create_table(pool, "orders", schema).unwrap();
             let b = Binder::new(cat);
-            assert!(b.bind(&parse_one("select nope from users").unwrap()).is_err());
+            assert!(b
+                .bind(&parse_one("select nope from users").unwrap())
+                .is_err());
             assert!(
-                b.bind(&parse_one("select id from users, orders").unwrap()).is_err(),
+                b.bind(&parse_one("select id from users, orders").unwrap())
+                    .is_err(),
                 "同名列不加限定必须报歧义"
             );
             assert!(b
@@ -1232,58 +1328,16 @@ mod tests {
             users(cat, pool);
             let b = Binder::new(cat);
             let plan = b.bind(&parse_one("select 1 + 2 * 3").unwrap()).unwrap();
-            assert!(plan.explain_text().contains("Project"), "{}", plan.explain_text());
+            assert!(
+                plan.explain_text().contains("Project"),
+                "{}",
+                plan.explain_text()
+            );
             // 折叠后的常量应出现在投影项里
             if let Plan::Query { node, .. } = &plan {
                 let s = node.explain(0);
                 assert!(s.contains('7'), "常量折叠失败: {s}");
             }
         });
-    }
-}
-
-/// 沿「扫描之上只允许 Filter/Sort」的链路收集列引用，返回被扫的表 id。
-///
-/// 返回 `None` 表示链路上有 JOIN、聚合或别的算子——这类形状不做投影裁剪。
-fn chain_columns(node: &Node, out: &mut Vec<u16>) -> Option<i64> {
-    match node {
-        Node::SeqScan {
-            table_id, filter, ..
-        } => {
-            if let Some(f) = filter {
-                walk_columns(f, &mut |i| out.push(i as u16));
-            }
-            Some(*table_id)
-        }
-        Node::IndexScan {
-            table_id, filter, ..
-        } => {
-            if let Some(f) = filter {
-                walk_columns(f, &mut |i| out.push(i as u16));
-            }
-            Some(*table_id)
-        }
-        Node::Filter { input, pred } => {
-            walk_columns(pred, &mut |i| out.push(i as u16));
-            chain_columns(input, out)
-        }
-        Node::Sort { input, keys } => {
-            for (e, _) in keys {
-                walk_columns(e, &mut |i| out.push(i as u16));
-            }
-            chain_columns(input, out)
-        }
-        _ => None,
-    }
-}
-
-fn set_projection(node: &mut Node, cols: &[u16]) {
-    match node {
-        Node::SeqScan { projection, .. } | Node::IndexScan { projection, .. } => {
-            *projection = Some(cols.to_vec());
-        }
-        Node::Filter { input, .. } => set_projection(input, cols),
-        Node::Sort { input, .. } => set_projection(input, cols),
-        _ => {}
     }
 }

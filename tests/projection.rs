@@ -136,7 +136,8 @@ fn joins_are_left_alone() {
         .unwrap();
     db.execute("CREATE TABLE v (id INT PRIMARY KEY, uid INT)")
         .unwrap();
-    db.execute("INSERT INTO u VALUES (1, 'x'), (2, 'y')").unwrap();
+    db.execute("INSERT INTO u VALUES (1, 'x'), (2, 'y')")
+        .unwrap();
     db.execute("INSERT INTO v VALUES (10, 1), (11, 2)").unwrap();
 
     let plan = explain(&mut db, "SELECT u.name FROM u JOIN v ON u.id = v.uid");
@@ -153,10 +154,14 @@ fn nulls_and_long_text_survive_the_skip() {
     seed(&mut db, 20);
     db.execute("INSERT INTO t VALUES (999, NULL, NULL, NULL)")
         .unwrap();
-    db.execute("UPDATE t SET payload = NULL WHERE id = 3").unwrap();
+    db.execute("UPDATE t SET payload = NULL WHERE id = 3")
+        .unwrap();
 
     // 选 id + payload（跨越了被跳过的 a、b），NULL 与长文本都要原样出来
-    let got = rows(&mut db, "SELECT id, payload FROM t WHERE id >= 3 ORDER BY id");
+    let got = rows(
+        &mut db,
+        "SELECT id, payload FROM t WHERE id >= 3 ORDER BY id",
+    );
     // 0..19 的 17 行 + 额外插入的 999
     assert_eq!(got.len(), 18);
     for r in &got {
@@ -176,7 +181,8 @@ fn pruned_results_match_the_full_row_path() {
     let mut db = tmp.open();
     seed(&mut db, 200);
     db.execute("DELETE FROM t WHERE b = 0").unwrap();
-    db.execute("UPDATE t SET a = a + 100 WHERE id < 50").unwrap();
+    db.execute("UPDATE t SET a = a + 100 WHERE id < 50")
+        .unwrap();
 
     let pruned = rows(&mut db, "SELECT id, a FROM t WHERE a > 50 ORDER BY id");
     let full = rows(&mut db, "SELECT * FROM t ORDER BY id");
@@ -218,7 +224,8 @@ fn update_and_delete_are_unaffected() {
     let mut db = tmp.open();
     seed(&mut db, 40);
 
-    db.execute("UPDATE t SET payload = 'x' WHERE b = 1").unwrap();
+    db.execute("UPDATE t SET payload = 'x' WHERE b = 1")
+        .unwrap();
     db.execute("DELETE FROM t WHERE a = 2").unwrap();
 
     let left = rows(&mut db, "SELECT id, payload FROM t WHERE payload = 'x'");

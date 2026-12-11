@@ -128,7 +128,8 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>> {
         }
 
         // 数字：整数或 `1.5` / `1.` / `.5`。指数形式暂不支持（会报语法错误而非静默错值）。
-        if c.is_ascii_digit() || (c == '.' && i + 1 < chars.len() && chars[i + 1].is_ascii_digit()) {
+        if c.is_ascii_digit() || (c == '.' && i + 1 < chars.len() && chars[i + 1].is_ascii_digit())
+        {
             let (start_line, start_col) = (line, col);
             let mut s = String::new();
             while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '.') {
@@ -138,19 +139,13 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>> {
             let tok = if s.contains('.') {
                 match s.parse::<f64>() {
                     Ok(v) if v.is_finite() => Tok::Real(v),
-                    _ => {
-                        return Err(parse_err(start_line, start_col, "非法的浮点常量"))
-                    }
+                    _ => return Err(parse_err(start_line, start_col, "非法的浮点常量")),
                 }
             } else {
                 match s.parse::<i64>() {
                     Ok(v) => Tok::Int(v),
                     Err(_) => {
-                        return Err(parse_err(
-                            start_line,
-                            start_col,
-                            "整数常量超出 i64 范围",
-                        ))
+                        return Err(parse_err(start_line, start_col, "整数常量超出 i64 范围"))
                     }
                 }
             };
@@ -308,10 +303,7 @@ mod tests {
 
     #[test]
     fn comments_are_skipped() {
-        assert_eq!(
-            toks("1 -- 注释\n2"),
-            vec![Tok::Int(1), Tok::Int(2)]
-        );
+        assert_eq!(toks("1 -- 注释\n2"), vec![Tok::Int(1), Tok::Int(2)]);
     }
 
     #[test]

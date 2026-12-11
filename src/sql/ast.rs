@@ -259,7 +259,13 @@ impl std::fmt::Display for Expr {
             }
             Expr::Func { name, args, star } => {
                 let a: Vec<String> = args.iter().map(|e| e.to_string()).collect();
-                write!(f, "{}({}{})", name.to_ascii_lowercase(), if *star { "*" } else { "" }, a.join(", "))
+                write!(
+                    f,
+                    "{}({}{})",
+                    name.to_ascii_lowercase(),
+                    if *star { "*" } else { "" },
+                    a.join(", ")
+                )
             }
             Expr::Star => write!(f, "*"),
         }

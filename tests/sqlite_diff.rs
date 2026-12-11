@@ -16,7 +16,7 @@
 //! 可以借宿主环境）。**没有 python 时这条测试会打印原因并跳过**，不会假装通过。
 
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 use minidb::database::Database;
@@ -61,7 +61,7 @@ struct Sqlite {
 
 impl Sqlite {
     /// `None` 表示本机没有可用的 python + sqlite3。
-    fn open(db_path: &PathBuf) -> Option<Self> {
+    fn open(db_path: &Path) -> Option<Self> {
         let probe = Command::new("python")
             .args(["-c", "import sqlite3"])
             .stdout(Stdio::null())
@@ -71,7 +71,11 @@ impl Sqlite {
             return None;
         }
         let mut child = Command::new("python")
-            .args(["-c", HELPER, db_path.to_str().expect("临时路径必须是 UTF-8")])
+            .args([
+                "-c",
+                HELPER,
+                db_path.to_str().expect("临时路径必须是 UTF-8"),
+            ])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -92,7 +96,9 @@ impl Sqlite {
         self.stdin.flush().expect("flush sqlite 进程失败");
 
         let mut head = String::new();
-        self.stdout.read_line(&mut head).expect("读 sqlite 进程失败");
+        self.stdout
+            .read_line(&mut head)
+            .expect("读 sqlite 进程失败");
         let head = head.trim_end();
         if let Some(msg) = head.strip_prefix("ERR ") {
             return Err(msg.to_string());
@@ -104,7 +110,9 @@ impl Sqlite {
         let mut rows = Vec::with_capacity(n);
         for _ in 0..n {
             let mut line = String::new();
-            self.stdout.read_line(&mut line).expect("读 sqlite 数据行失败");
+            self.stdout
+                .read_line(&mut line)
+                .expect("读 sqlite 数据行失败");
             let line = line.trim_end_matches(['\n', '\r']);
             rows.push(line.split('\t').map(|s| s.to_string()).collect());
         }
@@ -193,7 +201,9 @@ fn gen_stmt(rng: &mut Rng, live: &mut Vec<i64>, next_id: &mut i64, out: &mut Vec
         true
     } else if pick < 90 {
         let id = live[rng.below(live.len() as u64) as usize];
-        out.push(format!("SELECT id, a, s FROM t WHERE id = {id} ORDER BY id"));
+        out.push(format!(
+            "SELECT id, a, s FROM t WHERE id = {id} ORDER BY id"
+        ));
         true
     } else {
         out.push("SELECT COUNT(*) FROM t".to_string());

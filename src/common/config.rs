@@ -77,8 +77,10 @@ mod tests {
 
     #[test]
     fn too_few_frames_rejected() {
-        let mut cfg = Config::default();
-        cfg.buffer_frames = 2;
+        let cfg = Config {
+            buffer_frames: 2,
+            ..Default::default()
+        };
         assert!(cfg.validate().is_err());
     }
 }

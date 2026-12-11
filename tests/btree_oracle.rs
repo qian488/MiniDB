@@ -16,11 +16,8 @@ fn temp_dir(tag: &str) -> PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "minidb_m4_{tag}_{}_{}",
-        std::process::id(),
-        nanos
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("minidb_m4_{tag}_{}_{}", std::process::id(), nanos));
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
@@ -204,7 +201,10 @@ fn duplicate_keys_span_multiple_leaves() {
             page_id: i / 50 + 1,
             slot_id: (i % 50) as u16,
         };
-        assert!(tree.delete(db.pool(), &key, rid).unwrap(), "第 {i} 条删不掉");
+        assert!(
+            tree.delete(db.pool(), &key, rid).unwrap(),
+            "第 {i} 条删不掉"
+        );
     }
     assert!(tree.get(db.pool(), &key).unwrap().is_empty());
     let stats = tree.validate(db.pool()).unwrap();
@@ -492,7 +492,11 @@ fn random_keys_with_text_columns_match_oracle() {
     for _ in 0..3_000 {
         let a = alphabet[rng.below(alphabet.len() as u64) as usize];
         let b = alphabet[rng.below(alphabet.len() as u64) as usize];
-        let key = KeyBuilder::new().push_text(a).push_int(rng.below(5) as i64).push_text(b).finish();
+        let key = KeyBuilder::new()
+            .push_text(a)
+            .push_int(rng.below(5) as i64)
+            .push_text(b)
+            .finish();
         let rid = Rid {
             page_id: 1 + rng.below(4) as u32,
             slot_id: rng.below(9) as u16,
@@ -577,8 +581,15 @@ fn random_crash_points_never_break_the_tree() {
             ));
         }
         let probe = ikey(123_456);
-        tree.insert(db.pool(), &probe, Rid { page_id: 2, slot_id: 3 })
-            .unwrap();
+        tree.insert(
+            db.pool(),
+            &probe,
+            Rid {
+                page_id: 2,
+                slot_id: 3,
+            },
+        )
+        .unwrap();
         if let Err(err) = tree.validate(db.pool()) {
             failures.push(format!("seed {seed}: 崩溃后继续写入再校验失败: {err}"));
         }
@@ -587,6 +598,10 @@ fn random_crash_points_never_break_the_tree() {
         let _ = std::fs::remove_file(path.with_extension("db.wal"));
     }
 
-    assert!(failures.is_empty(), "崩溃恢复问题:\n{}", failures.join("\n"));
+    assert!(
+        failures.is_empty(),
+        "崩溃恢复问题:\n{}",
+        failures.join("\n")
+    );
     cleanup(&dir);
 }
