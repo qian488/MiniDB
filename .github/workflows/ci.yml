@@ -6,6 +6,10 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+  # 每周一 04:17 跑一次慢验收。cron 只在默认分支生效，且 GitHub 会自动延迟
+  # 几分钟到几小时触发，避开整点的排队高峰。
+  schedule:
+    - cron: "17 4 * * 1"
 
 env:
   CARGO_INCREMENTAL: "0"
@@ -71,7 +75,7 @@ jobs:
         run: cargo test --test sqlite_diff -- --nocapture
 
   # 慢验收：100 万行 × 200 次随机崩溃，release 下约 6 分钟。
-  # 放 nightly（每周跑一次）而不是每次 push——它验的是持久性，不是改一行会不会崩。
+  # 只在定时触发或手动触发时跑——它验的是持久性，不是「改一行会不会崩」。
   slow:
     name: 慢验收（百万行 × 200 崩溃）
     runs-on: ubuntu-latest
@@ -84,7 +88,3 @@ jobs:
           rustup default stable
       - name: 百万行持久性验收
         run: cargo test --release --test durability_1m -- --ignored --nocapture
-
-  # 每天跑一次慢验收：schedule 只在默认分支的定时触发里生效。
-  schedule:
-    - cron: "17 4 * * 1"
