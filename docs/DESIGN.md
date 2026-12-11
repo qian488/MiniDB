@@ -924,7 +924,7 @@ P3 运维 / W 明确不做）。其中最紧的是 P0-2 事务号上限检测，
 | **M8 流式扫描与早停** ✅ | `HeapCursor`、`LIMIT` 早停、有界 `Sort`、`count(*)` 快路径 | `LIMIT 10` 的延迟与表大小无关（9µs，改前 56ms）；`tests/stream_scan.rs` 11 个用例 | ~500 行 |
 | **M9 物理回收** ✅ | `Page::compact`、`TableHeap::vacuum`、`free_hint` 复用、WAL `PageImage`、`VACUUM [表]` | 删除 90% 后重插，有 `VACUUM` 比没有少 60+ 页；`tests/vacuum.rs` 10 个用例（含崩溃重放） | ~450 行 |
 | **M10 缺口补齐** ✅ | 整库排他锁、`decode_selected` 投影裁剪、WAL `base_lsn` + checkpoint 换文件、SQLite 差分、百万行崩溃验收 | 第二个句柄拿到 `Locked`；`EXPLAIN` 出现 `[proj: ...]`；checkpoint 后 WAL 只剩 12 字节；1 万条语句与 SQLite 一致；1M × 200 崩溃通过 | ~700 行 |
-| **M11 工程基建** ✅ | README、GitHub Actions CI、`cargo fmt` + `clippy -D warnings` 全绿、`.gitattributes` 锁定 LF、模块重命名去同名告警 | `cargo fmt --all -- --check` 通过；`cargo clippy --all-targets -- -D warnings` 零告警；CI 四个 job（check / diff / slow）本地逐条跑通；README 里的 SQL 与 Rust 示例逐条实测 | ~400 行 |
+| **M11 工程基建** ✅ | README、GitHub Actions CI、`cargo fmt` + `clippy -D warnings` 全绿、`.gitattributes` 锁定 LF、模块重命名去同名告警 | `cargo fmt --all -- --check` 通过；`cargo clippy --all-targets -- -D warnings` 零告警；GitHub 上 CI 真实跑绿（`build·test·lint` 8 步全绿、`diff` 全绿、`slow` 正确跳过）；README 里的 SQL 与 Rust 示例逐条实测 | ~400 行 |
 
 顺序不可交换：**M3 必须在 M4 之前完成**——B+Tree 一旦开始写，页格式与 LSN 语义就被固化，再回头补 WAL 要重写全部页操作。
 
@@ -1268,4 +1268,5 @@ MiniDB/
 | 3 | `cargo fmt --check` 从来没通过过（40 个文件） | 之前每次改代码都是手工编辑，从没跑过 rustfmt | 一次性 `cargo fmt --all`，改完 286 个测试仍全绿。**大范围格式化是有风险的动作**，必须配一次全量回归才敢提交 |
 | 4 | 本地 `fmt --check` 过、Linux CI 上却可能失败 | Windows 的 `core.autocrlf=true` 把工作区文件 checkout 成 CRLF，而 rustfmt 输出 LF；CI 在 Linux 上检出 LF。两边对「什么是规范格式」的判断不一致 | 加 `.gitattributes`：`*.rs text eol=lf`（以及 `*.toml` / `*.yml` / `*.md` / `*.sql` / `*.expected`）。用 `git add --renormalize .` 把索引里的 74 个文件全部规范成 LF。**快照测试（逐字节比对）最怕换行符变化**，这条规则同时保护了它 |
 | 5 | `clippy` 清零后冒出**新的**告警（`variable does not need to be mutable`） | 修 `type_complexity` 时把元组改成命名结构体，解构方式跟着变了，`mut acc` 变成多余的 | 再修一轮。**告警清零是收敛过程，不是一遍过**——每修一条都可能暴露下一条 |
-| 6 | README 里的示例输出格式写错了 | 我按「表格框线」写了，实际输出是 `id \| name \| age` 的管道格式 | 写完立刻把 README 里的每条 SQL 灌进 CLI 跑一遍，把**库调用示例**也真的建了个 crate 编译运行。**README 里没被执行过的示例等于假文档** |
+| 6 | **CI 在 GitHub 上「0 个 job + 立即失败」**——连 `check` 都没跑起来 | `schedule:` 被我缩进到了 `jobs:` 之下。`jobs` 下的每个键都必须是 job（要有 `runs-on`），多一个没有的键，GitHub **拒绝解析整份工作流** | `schedule` 移到顶层（与 `jobs` 同级）。**教训**：YAML 能被 `yaml.safe_load` 解析不等于 GitHub 会接受——工作流的语义规则（哪些键合法、放在哪层）不在 YAML 语法里。修完用 PyYAML 断言「顶层 `on` 含 `schedule`、`jobs` 恰好三个」，再推上去看真实运行结果 |
+| 7 | README 里的示例输出格式写错了 | 我按「表格框线」写了，实际输出是 `id \| name \| age` 的管道格式 | 写完立刻把 README 里的每条 SQL 灌进 CLI 跑一遍，把**库调用示例**也真的建了个 crate 编译运行。**README 里没被执行过的示例等于假文档** |
