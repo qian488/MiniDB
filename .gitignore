@@ -1,6 +1,6 @@
 /target
 *.db
 *.db.wal
-wal/
+/wal/
 *.log
 /.workbuddy/

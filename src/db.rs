@@ -17,9 +17,9 @@ use crate::common::consts::DEFAULT_BUFFER_FRAMES;
 use crate::common::error::{DbError, Result};
 use crate::storage::buffer_pool::{BufferPool, BufferPoolStats};
 use crate::storage::pager::{Meta, Pager};
-use crate::wal::recovery::{recover, RecoveryOutcome};
+use crate::wal::log::{Wal, WalStats};
 use crate::wal::record::Record;
-use crate::wal::wal::{Wal, WalStats};
+use crate::wal::recovery::{recover, RecoveryOutcome};
 
 /// 数据库文件对应的 WAL 文件：`xxx.db` -> `xxx.db.wal`。
 ///
@@ -236,7 +236,11 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        std::env::temp_dir().join(format!("minidb_db_{tag}_{}_{}.db", std::process::id(), nanos))
+        std::env::temp_dir().join(format!(
+            "minidb_db_{tag}_{}_{}.db",
+            std::process::id(),
+            nanos
+        ))
     }
 
     fn cleanup(path: &Path) {

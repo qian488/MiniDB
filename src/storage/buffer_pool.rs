@@ -22,8 +22,8 @@ use crate::common::consts::MIN_BUFFER_FRAMES;
 use crate::common::error::{DbError, Result};
 use crate::storage::page::{Page, PageType};
 use crate::storage::pager::{Meta, Pager};
+use crate::wal::log::Wal;
 use crate::wal::record::Payload;
-use crate::wal::wal::Wal;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BufferPoolStats {
@@ -85,7 +85,9 @@ impl PageGuard {
 
     pub fn page(&self) -> Ref<'_, Page> {
         Ref::map(self.frame.borrow(), |f| {
-            f.page.as_ref().expect("页帧已被驱逐：不应发生（pin 期间不可淘汰）")
+            f.page
+                .as_ref()
+                .expect("页帧已被驱逐：不应发生（pin 期间不可淘汰）")
         })
     }
 
@@ -142,7 +144,9 @@ impl BufferPool {
         let wal = pager.wal();
         let inner = Inner {
             pager,
-            frames: (0..frames).map(|_| Rc::new(RefCell::new(Frame::empty()))).collect(),
+            frames: (0..frames)
+                .map(|_| Rc::new(RefCell::new(Frame::empty())))
+                .collect(),
             page_table: HashMap::new(),
             clock: 0,
             stats: BufferPoolStats::default(),
@@ -495,7 +499,11 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        std::env::temp_dir().join(format!("minidb_bp_{tag}_{}_{}.db", std::process::id(), nanos))
+        std::env::temp_dir().join(format!(
+            "minidb_bp_{tag}_{}_{}.db",
+            std::process::id(),
+            nanos
+        ))
     }
 
     fn cleanup(path: &Path) {

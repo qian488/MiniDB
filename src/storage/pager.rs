@@ -16,8 +16,8 @@ use std::rc::Rc;
 use crate::common::consts::{FORMAT_VERSION, MAGIC, META_PAGE_ID, PAGE_SIZE};
 use crate::common::error::{DbError, Result};
 use crate::storage::page::{Page, PageType};
+use crate::wal::log::Wal;
 use crate::wal::record::{MetaImage, Payload};
-use crate::wal::wal::Wal;
 
 const META_DATA_OFF: usize = 32;
 const OFF_MAGIC: usize = META_DATA_OFF;
@@ -402,7 +402,8 @@ impl Pager {
         if page_id > file_pages {
             let filler = Page::new(PageType::Free);
             for pid in file_pages..page_id {
-                self.file.seek(SeekFrom::Start(pid as u64 * PAGE_SIZE as u64))?;
+                self.file
+                    .seek(SeekFrom::Start(pid as u64 * PAGE_SIZE as u64))?;
                 self.file.write_all(filler.as_bytes())?;
             }
         }
@@ -450,8 +451,7 @@ impl Pager {
             .copy_from_slice(&meta.catalog_root.to_le_bytes());
         buf[OFF_NEXT_TXN..OFF_NEXT_TXN + 4].copy_from_slice(&meta.next_txn_id.to_le_bytes());
         buf[OFF_NEXT_TS..OFF_NEXT_TS + 8].copy_from_slice(&meta.next_ts.to_le_bytes());
-        buf[OFF_CHECKPOINT..OFF_CHECKPOINT + 4]
-            .copy_from_slice(&meta.checkpoint_lsn.to_le_bytes());
+        buf[OFF_CHECKPOINT..OFF_CHECKPOINT + 4].copy_from_slice(&meta.checkpoint_lsn.to_le_bytes());
         buf[OFF_META_LSN..OFF_META_LSN + 4].copy_from_slice(&meta.meta_lsn.to_le_bytes());
         buf[HDR_PAGE_LSN_OFF..HDR_PAGE_LSN_OFF + 4].copy_from_slice(&meta.meta_lsn.to_le_bytes());
         page.reseal();
@@ -565,7 +565,11 @@ mod tests {
         }
 
         {
-            let mut f = OpenOptions::new().read(true).write(true).open(&path).unwrap();
+            let mut f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .unwrap();
             f.seek(SeekFrom::Start(3 * PAGE_SIZE as u64 + 200)).unwrap();
             let mut b = [0u8; 1];
             f.read_exact(&mut b).unwrap();
@@ -700,9 +704,12 @@ mod tests {
 
         // 第一条 NEW_PAGE 的 lsn 就是文件头之后的第一偏移（M10 起头是 12 字节）。
         // page_lsn 0 因此可以被安全地用作「这一页从未写过日志」。
-        assert_eq!(page1.page_lsn(), crate::wal::wal::WAL_HEADER_SIZE);
+        assert_eq!(page1.page_lsn(), crate::wal::log::WAL_HEADER_SIZE);
         assert!(page2.page_lsn() > page1.page_lsn());
-        assert!(first_meta_lsn > page1.page_lsn(), "UPDATE_META 排在 NEW_PAGE 之后");
+        assert!(
+            first_meta_lsn > page1.page_lsn(),
+            "UPDATE_META 排在 NEW_PAGE 之后"
+        );
         assert!(
             pager.meta().meta_lsn > first_meta_lsn,
             "每次分配都要刷新 META 快照"
@@ -712,9 +719,8 @@ mod tests {
         let bytes = std::fs::read(&wal_path).unwrap();
 
         // 记录顺序：NEW_PAGE(1) → UPDATE_META → NEW_PAGE(2) → UPDATE_META
-        let hdr = crate::wal::wal::WAL_HEADER_SIZE as usize;
-        let (r0, n0) =
-            crate::wal::record::Record::decode(&bytes[hdr..], hdr as u32).unwrap();
+        let hdr = crate::wal::log::WAL_HEADER_SIZE as usize;
+        let (r0, n0) = crate::wal::record::Record::decode(&bytes[hdr..], hdr as u32).unwrap();
         assert_eq!(r0.lsn, page1.page_lsn());
         match r0.payload {
             Payload::NewPage { page_id, page_type } => {
@@ -730,7 +736,11 @@ mod tests {
 
         let off2 = off1 + n1;
         let (r2, _) = crate::wal::record::Record::decode(&bytes[off2..], off2 as u32).unwrap();
-        assert_eq!(r2.lsn, page2.page_lsn(), "页 2 的 page_lsn 必须等于它的 NEW_PAGE lsn");
+        assert_eq!(
+            r2.lsn,
+            page2.page_lsn(),
+            "页 2 的 page_lsn 必须等于它的 NEW_PAGE lsn"
+        );
         assert!(matches!(
             r2.payload,
             Payload::NewPage { page_id, .. } if page_id == pid2

@@ -1,0 +1,22 @@
+# 统一换行符为 LF。
+#
+# 为什么必须显式写：Windows 的 `core.autocrlf=true` 会在 checkout 时把 LF 转成 CRLF。
+# 本地 `cargo fmt --check` 因此能过，但 Linux CI 上检出的是 LF 版本、格式化输出也是 LF，
+# 两边一致——问题出在「本地工作区是 CRLF」：改了代码后本地 fmt 与 CI fmt 的判断可能不同。
+# 更要紧的是快照测试（`tests/sql/*.expected` 逐字节比对）在换行符变化时会被无声打破。
+#
+# `text=auto` 让 git 自行判断二进制与文本；显式列出 `*.rs` 是为了保证 Rust 源码
+# 在任何平台 checkout 出来的都是 LF——rustfmt 的输出是 LF，混着 CRLF 会让
+# `cargo fmt --check` 在不同平台上给出不同结论。
+
+* text=auto eol=lf
+
+*.rs    text eol=lf
+*.toml  text eol=lf
+*.yml   text eol=lf
+*.yaml  text eol=lf
+*.md    text eol=lf
+*.sql   text eol=lf
+*.expected text eol=lf
+.gitignore     text eol=lf
+.gitattributes text eol=lf

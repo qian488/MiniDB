@@ -19,11 +19,8 @@ fn temp_dir(tag: &str) -> PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "minidb_m3_{tag}_{}_{}",
-        std::process::id(),
-        nanos
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("minidb_m3_{tag}_{}_{}", std::process::id(), nanos));
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
@@ -60,7 +57,8 @@ fn verify_all_pages_readable(db: &Db) {
         });
         let page = guard.page();
         // page() 已经过 from_bytes 校验，这里再确认类型合法
-        page.page_type().unwrap_or_else(|e| panic!("页 {pid} 类型非法: {e}"));
+        page.page_type()
+            .unwrap_or_else(|e| panic!("页 {pid} 类型非法: {e}"));
         drop(page);
     }
 }
@@ -135,7 +133,11 @@ fn crash_mid_transaction_leaves_readable_database() {
     let got = scan_all(&db, 1);
 
     // 已提交的行必须全在
-    assert!(got.len() >= committed.len(), "已提交的行不能丢: {}", got.len());
+    assert!(
+        got.len() >= committed.len(),
+        "已提交的行不能丢: {}",
+        got.len()
+    );
     // 未提交的行可能残留（M3 不做 undo），但只能是尾部的一部分
     assert!(
         got.len() <= committed.len() + inflight.len(),
@@ -172,7 +174,10 @@ fn torn_tail_is_truncated_and_data_survives() {
     let before = std::fs::metadata(&wal_path).unwrap().len();
     {
         use std::io::Write;
-        let mut f = std::fs::OpenOptions::new().append(true).open(&wal_path).unwrap();
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&wal_path)
+            .unwrap();
         f.write_all(&[0xAB; 23]).unwrap();
         f.sync_data().unwrap();
     }
@@ -214,7 +219,10 @@ fn truncating_the_last_record_drops_only_that_record() {
     // 从尾部砍掉 3 字节：最后一条记录不完整
     let wal_path = minidb::db::wal_path_for(&path);
     let len = std::fs::metadata(&wal_path).unwrap().len();
-    let f = std::fs::OpenOptions::new().write(true).open(&wal_path).unwrap();
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&wal_path)
+        .unwrap();
     f.set_len(len - 3).unwrap();
     f.sync_data().unwrap();
     drop(f);
@@ -224,7 +232,11 @@ fn truncating_the_last_record_drops_only_that_record() {
     verify_all_pages_readable(&db);
     // 数据页早已落盘，砍掉一条尾部日志不影响已提交的行
     let got = scan_all(&db, 1);
-    assert_eq!(got.len(), expected.len(), "已落盘的行不能因为尾部日志缺失而消失");
+    assert_eq!(
+        got.len(),
+        expected.len(),
+        "已落盘的行不能因为尾部日志缺失而消失"
+    );
     db.close().unwrap();
     cleanup(&dir);
 }
@@ -251,9 +263,8 @@ fn corrupted_middle_record_is_rejected() {
     // 找第二条记录（跳过 NEW_PAGE），改它 payload 里的一个字节。
     // 文件头是 magic(4) + base_lsn(4) + 保留(4)，记录从偏移 12 开始。
     let base = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-    let hdr = minidb::wal::wal::WAL_HEADER_SIZE as usize;
-    let (first, first_len) =
-        minidb::wal::Record::decode(&bytes[hdr..], base + hdr as u32).unwrap();
+    let hdr = minidb::wal::log::WAL_HEADER_SIZE as usize;
+    let (first, first_len) = minidb::wal::Record::decode(&bytes[hdr..], base + hdr as u32).unwrap();
     let second_off = (first.lsn - base) as usize + first_len;
     let (_second, _) =
         minidb::wal::Record::decode(&bytes[second_off..], first.lsn + first_len as u32).unwrap();
@@ -367,11 +378,7 @@ fn data_file_can_be_rolled_back_to_meta_page_only() {
     let db = Db::open_with(&path, 256).unwrap();
     assert!(db.recovery().redone > 0, "所有数据页都没了，必须重放");
     verify_all_pages_readable(&db);
-    assert_eq!(
-        scan_all(&db, 1),
-        expected,
-        "只靠 WAL 必须能重建出全部行"
-    );
+    assert_eq!(scan_all(&db, 1), expected, "只靠 WAL 必须能重建出全部行");
     db.close().unwrap();
     cleanup(&dir);
 }
@@ -399,18 +406,27 @@ fn reusing_a_freed_page_does_not_resurrect_old_rows() {
         let handle = Rc::new(RefCell::new(wal));
         {
             let mut w = handle.borrow_mut();
-            w.append(Payload::NewPage { page_id: 1, page_type: PageType::Heap as u8 })
-                .unwrap();
+            w.append(Payload::NewPage {
+                page_id: 1,
+                page_type: PageType::Heap as u8,
+            })
+            .unwrap();
             w.append(Payload::Insert {
                 page_id: 1,
                 slot_id: 0,
                 tuple: b"old".to_vec(),
             })
             .unwrap();
-            w.append(Payload::NewPage { page_id: 1, page_type: PageType::Free as u8 })
-                .unwrap();
-            w.append(Payload::NewPage { page_id: 1, page_type: PageType::Heap as u8 })
-                .unwrap();
+            w.append(Payload::NewPage {
+                page_id: 1,
+                page_type: PageType::Free as u8,
+            })
+            .unwrap();
+            w.append(Payload::NewPage {
+                page_id: 1,
+                page_type: PageType::Heap as u8,
+            })
+            .unwrap();
             w.append(Payload::Insert {
                 page_id: 1,
                 slot_id: 0,
@@ -439,7 +455,10 @@ struct Lcg(u64);
 
 impl Lcg {
     fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         self.0 >> 11
     }
     fn below(&mut self, n: u64) -> u64 {
@@ -546,11 +565,18 @@ fn two_hundred_random_crashes_never_lose_committed_data() {
         for (i, bytes) in got.iter().enumerate() {
             assert_eq!(bytes, &row(i as u32), "iter {iter}: 第 {i} 行内容错位");
         }
-        assert_eq!(db.recovery().losers.len(), 0, "iter {iter}: 不应有 loser（崩溃点在语句边界）");
+        assert_eq!(
+            db.recovery().losers.len(),
+            0,
+            "iter {iter}: 不应有 loser（崩溃点在语句边界）"
+        );
         db.close().unwrap();
     }
 
-    assert!(crashes_mid_txn > 0, "随机序列里应包含「事务进行中崩溃」的用例");
+    assert!(
+        crashes_mid_txn > 0,
+        "随机序列里应包含「事务进行中崩溃」的用例"
+    );
     assert!(total_redone > 0, "至少要有一次真的发生了重放");
     cleanup(&dir);
 }
@@ -577,7 +603,10 @@ fn every_page_type_roundtrips_through_recovery() {
         4,
         "磁盘 META 还停留在创建时（page_count=1），必须由 UPDATE_META 重放纠正"
     );
-    assert_eq!(db.pool().fetch(1).unwrap().page().page_type().unwrap(), PageType::Heap);
+    assert_eq!(
+        db.pool().fetch(1).unwrap().page().page_type().unwrap(),
+        PageType::Heap
+    );
     assert_eq!(
         db.pool().fetch(2).unwrap().page().page_type().unwrap(),
         PageType::BtreeLeaf
@@ -613,7 +642,10 @@ fn checkpoint_shrinks_the_wal_and_keeps_the_data() {
         db.pool().flush_all().unwrap();
 
         let before = wal_len(&path);
-        assert!(before > 50_000, "2000 行应该写出可观的日志，实际 {before} 字节");
+        assert!(
+            before > 50_000,
+            "2000 行应该写出可观的日志，实际 {before} 字节"
+        );
 
         db.checkpoint().unwrap();
         let after = wal_len(&path);
