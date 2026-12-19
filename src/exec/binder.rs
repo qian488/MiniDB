@@ -4,8 +4,7 @@
 //!
 //! 1. **名字解析**：`a` / `t.a` → 行内下标；歧义与未知列在此报错。
 //! 2. **类型检查**（§8.5）：只允许 INT/REAL 互通，其余严格同类。
-//! 3. **规则优化**（§8.4）：谓词下推、等值命中索引、常量折叠、投影裁剪
-//!    （裁剪体现为：执行器只读需要的列——本项目按整行读，故只落实前三项）。
+//! 3. **规则优化**（§8.4）：谓词下推、索引选择、常量折叠、投影裁剪。
 //!
 //! 顺序很关键：**先建 scope、再绑定 WHERE、最后建扫描节点**。反过来的话，
 //! 谓词下推需要「先造节点再改节点」，计划树就得变成可变结构。
@@ -243,26 +242,14 @@ impl<'a> Binder<'a> {
         }
 
         // 3) 建扫描节点（顺带做「等值命中索引」的规则优化）
-        let mut scans: Vec<Node> = Vec::with_capacity(tables.len());
-        for (i, t) in tables.iter().enumerate() {
-            let preds = std::mem::take(&mut per_table[i]);
-            scans.push(self.build_scan(t, preds)?);
-        }
+        let mut scans = tables
+            .iter()
+            .zip(per_table)
+            .map(|(table, preds)| self.build_scan(table, preds));
 
         // 4) 按书写顺序左深连接
-        let mut node = scans.into_iter().next().unwrap_or(Node::SingleRow);
-        for (i, j) in joins.into_iter().enumerate() {
-            // joins[i] 的右表是 tables[i + 1]；该表的谓词已在第 2 步下推
-            let rb = &tables[i + 1];
-            let right = self.build_scan(rb, Vec::new())?;
-            let on = match &j.on {
-                Some(e) => {
-                    let b = self.bind_expr(e, &scope)?;
-                    require_bool(&b, "JOIN ON")?;
-                    Some(b.expr)
-                }
-                None => None,
-            };
+        let mut node = scans.next().unwrap_or(Node::SingleRow);
+        for (right, on) in scans.zip(joins) {
             node = Node::Join {
                 left: Box::new(node),
                 right: Box::new(right),
@@ -278,17 +265,24 @@ impl<'a> Binder<'a> {
             };
         }
 
-        // 6) ORDER BY（先绑 scope，再试输出别名）
+        let aggregate = match &sel.items {
+            SelectItems::List(items) => items.iter().find(|item| is_count(&item.expr)),
+            SelectItems::Star => None,
+        };
+
+        // 6) ORDER BY 的裸列名优先解析为输出别名，其他表达式从输入解析。
         let mut sort_keys = Vec::new();
         for k in &sel.order_by {
-            let e = match self.bind_expr(&k.expr, &scope) {
-                Ok(b) => b.expr,
-                Err(err) => match alias_binding(&k.expr, &sel.items, &scope) {
-                    Some(b) => b,
-                    None => return Err(err),
-                },
-            };
-            sort_keys.push((e, k.asc));
+            let ast = alias_binding(&k.expr, &sel.items).unwrap_or(&k.expr);
+            if aggregate.is_some() && is_count(ast) {
+                self.bind_count(ast, &scope)?;
+            } else {
+                let e = self.bind_expr(ast, &scope)?.expr;
+                // 无 GROUP BY 的 COUNT 始终产出一行。
+                if aggregate.is_none() {
+                    sort_keys.push((e, k.asc));
+                }
+            }
         }
 
         // 7) 投影 / 聚合
@@ -320,23 +314,13 @@ impl<'a> Binder<'a> {
                 )
             }
             SelectItems::List(list) => {
-                let agg = list.iter().find(|i| is_count(&i.expr));
-                if let Some(item) = agg {
+                if let Some(item) = aggregate {
                     if list.len() != 1 {
                         return Err(DbError::Unsupported(
                             "聚合查询里不能与普通列混用（不支持 GROUP BY）".into(),
                         ));
                     }
-                    let (star, e) = match &item.expr {
-                        AstExpr::Func { args, star, .. } => {
-                            let e = match args.first() {
-                                Some(a) => Some(self.bind_expr(a, &scope)?.expr),
-                                None => None,
-                            };
-                            (*star, e)
-                        }
-                        _ => return Err(DbError::Internal("聚合识别不一致")),
-                    };
+                    let (star, e) = self.bind_count(&item.expr, &scope)?;
                     let label = item.alias.clone().unwrap_or_else(|| "count".to_string());
                     let node = Node::Project {
                         input: Box::new(Node::Count {
@@ -421,6 +405,17 @@ impl<'a> Binder<'a> {
         Ok(Plan::Query { node, columns })
     }
 
+    fn bind_count(&self, e: &AstExpr, scope: &Scope) -> Result<(bool, Option<Expr>)> {
+        let AstExpr::Func { args, star, .. } = e else {
+            return Err(DbError::Internal("聚合识别不一致"));
+        };
+        match (*star, args.as_slice()) {
+            (true, []) => Ok((true, None)),
+            (false, [arg]) => Ok((false, Some(self.bind_expr(arg, scope)?.expr))),
+            _ => Err(DbError::Unsupported("COUNT 需要 `*` 或一个表达式".into())),
+        }
+    }
+
     /// 投影裁剪（§8.4 规则 3）：把「上面到底要用哪些列」推到扫描节点。
     ///
     /// 只在单表链路上做：有 JOIN 时列下标是拼接后的全局下标，按单表算集合必错；
@@ -467,27 +462,35 @@ impl<'a> Binder<'a> {
     ///
     /// `joins[i]` 描述的是 `tables[i + 1]` 这棵右表如何接进左边：逗号连接与
     /// CROSS JOIN 的 `on` 为 `None`。左深顺序天然由 `tables` 的顺序给出。
-    fn build_scope(&self, from: &[FromItem]) -> Result<(Scope, Vec<TableBind>, Vec<JoinSpec>)> {
+    fn build_scope(&self, from: &[FromItem]) -> Result<(Scope, Vec<TableBind>, Vec<Option<Expr>>)> {
         let mut scope = Scope::default();
         let mut tables: Vec<TableBind> = Vec::new();
-        let mut joins: Vec<JoinSpec> = Vec::new();
+        let mut joins = Vec::new();
 
         for item in from {
             match item {
                 FromItem::Table(t) => {
                     if !tables.is_empty() {
-                        joins.push(JoinSpec { on: None });
+                        joins.push(None);
                     }
                     self.push_table(t, &mut scope, &mut tables)?;
                 }
                 FromItem::Joined { base, joins: js } => {
                     if !tables.is_empty() {
-                        joins.push(JoinSpec { on: None });
+                        joins.push(None);
                     }
                     self.push_table(base, &mut scope, &mut tables)?;
                     for j in js {
-                        joins.push(JoinSpec { on: j.on.clone() });
                         self.push_table(&j.table, &mut scope, &mut tables)?;
+                        let on = match &j.on {
+                            Some(e) => {
+                                let b = self.bind_expr(e, &scope)?;
+                                require_bool(&b, "JOIN ON")?;
+                                Some(b.expr)
+                            }
+                            None => None,
+                        };
+                        joins.push(on);
                     }
                 }
             }
@@ -532,10 +535,9 @@ impl<'a> Binder<'a> {
     /// 索引选择按「等值列数多者优先，其次有范围者优先」排序。只在**没有更优候选**
     /// 时退到全表扫描——注意「一条谓词都用不上」也算不可用：顺着叶子链扫完整棵树
     /// 并不比顺序扫堆表便宜。
-    fn build_scan(&self, t: &TableBind, preds: Vec<Expr>) -> Result<Node> {
-        let mut best: Option<(usize, usize, bool)> = None; // (位置, 等值列数, 有范围)
-        let mut best_range: Option<IndexRange> = None;
-        for (pos, idx) in self.catalog.indexes_for(t.table_id).into_iter().enumerate() {
+    fn build_scan(&self, t: &TableBind, preds: Vec<Expr>) -> Node {
+        let mut best: Option<(&IndexMeta, IndexRange, (usize, bool))> = None;
+        for idx in self.catalog.indexes_for(t.table_id) {
             let Some(range) = self.match_index(t, idx, &preds) else {
                 continue;
             };
@@ -546,36 +548,24 @@ impl<'a> Binder<'a> {
                 range.eq.len(),
                 range.lower.is_some() || range.upper.is_some(),
             );
-            let better = match best {
-                None => true,
-                Some((_, eq_len, has_range)) => key > (eq_len, has_range),
-            };
-            if better {
-                best = Some((pos, key.0, key.1));
-                best_range = Some(range);
+            if best.as_ref().is_none_or(|(_, _, score)| key > *score) {
+                best = Some((idx, range, key));
             }
         }
 
-        let best_pos = best.map(|(pos, ..)| pos);
+        let mut filter = preds.into_iter().reduce(|left, right| Expr::Binary {
+            op: BinOp::And,
+            left: Box::new(left),
+            right: Box::new(right),
+        });
+        if t.start != 0 {
+            if let Some(filter) = &mut filter {
+                rebase_columns(filter, t.start);
+            }
+        }
 
-        let filter = if preds.is_empty() {
-            None
-        } else {
-            Some(
-                preds
-                    .into_iter()
-                    .reduce(|a, b| Expr::Binary {
-                        op: BinOp::And,
-                        left: Box::new(a),
-                        right: Box::new(b),
-                    })
-                    .expect("非空"),
-            )
-        };
-
-        if let (Some(pos), Some(range)) = (best_pos, best_range) {
-            let idx = (*self.catalog.indexes_for(t.table_id)[pos]).clone();
-            return Ok(Node::IndexScan {
+        if let Some((idx, range, _)) = best {
+            return Node::IndexScan {
                 table: t.display(),
                 table_id: t.table_id,
                 index: idx.name.clone(),
@@ -583,20 +573,20 @@ impl<'a> Binder<'a> {
                 range,
                 filter,
                 projection: None,
-            });
+            };
         }
 
-        Ok(Node::SeqScan {
+        Node::SeqScan {
             table: t.display(),
             table_id: t.table_id,
             filter,
             projection: None,
-        })
+        }
     }
 
     /// 判断某个索引能覆盖多少谓词，产出扫描区间；一条都用不上时返回 `None`。
     ///
-    /// 只认「索引列看图 op 常量」这一种形状：`col op col`、`col op 函数(...)`
+    /// 只认「索引列 op 常量」这一种形状：`col op col`、`col op 函数(...)`
     /// 都不是常量区间，交给残余谓词逐行判断。
     fn match_index(&self, t: &TableBind, idx: &IndexMeta, preds: &[Expr]) -> Option<IndexRange> {
         let meta = self.catalog.table_by_id(t.table_id)?;
@@ -605,10 +595,9 @@ impl<'a> Binder<'a> {
         // 1) 最左前缀：从第一列开始，连续能取到「等值」的尽可能多
         for c in &idx.columns {
             let ty = meta.schema.columns()[*c].ty;
-            let Some(v) = const_eq(preds, t.start + c) else {
+            let Some(v) = const_eq(preds, t.start + c).and_then(|v| coerce_to(v, ty)) else {
                 break;
             };
-            let v = coerce_to(v, ty)?;
             range.eq.push(KeyTerm {
                 column: meta.schema.columns()[*c].name.clone(),
                 value: Expr::Const(v),
@@ -756,7 +745,7 @@ impl<'a> Binder<'a> {
             None => Vec::new(),
         };
         let t = &tables[0];
-        let input = self.build_scan(t, preds)?;
+        let input = self.build_scan(t, preds);
 
         Ok(Plan::Update {
             table: meta.name.clone(),
@@ -786,7 +775,7 @@ impl<'a> Binder<'a> {
             }
             None => Vec::new(),
         };
-        let input = self.build_scan(&tables[0], preds)?;
+        let input = self.build_scan(&tables[0], preds);
         Ok(Plan::Delete {
             table: meta.name.clone(),
             table_id: meta.table_id,
@@ -825,22 +814,20 @@ impl<'a> Binder<'a> {
                 let b = self.bind_expr(expr, scope)?;
                 match op {
                     ast::UnaryOp::Neg => {
-                        let ty = b.ty.ok_or(DbError::TypeMismatch {
-                            expected: "数值",
-                            got: "NULL",
-                        })?;
-                        if !expr::is_numeric(ty) {
-                            return Err(DbError::TypeMismatch {
-                                expected: "数值",
-                                got: ty.name(),
-                            });
+                        if let Some(ty) = b.ty {
+                            if !expr::is_numeric(ty) {
+                                return Err(DbError::TypeMismatch {
+                                    expected: "数值",
+                                    got: ty.name(),
+                                });
+                            }
                         }
                         Ok(fold(
                             Expr::Unary {
                                 op: *op,
                                 expr: Box::new(b.expr),
                             },
-                            Some(ty),
+                            b.ty,
                         ))
                     }
                     ast::UnaryOp::Not => {
@@ -925,11 +912,6 @@ impl<'a> Binder<'a> {
             AstExpr::Star => Err(DbError::Unsupported("* 不能出现在这里".into())),
         }
     }
-}
-
-/// JOIN 链上的一个连接点：右表的 ON 条件（右表按顺序对应 `tables[i + 1]`）。
-struct JoinSpec {
-    on: Option<AstExpr>,
 }
 
 fn require_bool(b: &Bound, _ctx: &str) -> Result<()> {
@@ -1019,6 +1001,19 @@ fn walk_columns(e: &Expr, f: &mut impl FnMut(usize)) {
     }
 }
 
+/// 扫描只返回当前表的列，谓词下推后把全局下标换成表内下标。
+fn rebase_columns(e: &mut Expr, start: usize) {
+    match e {
+        Expr::Const(_) => {}
+        Expr::Column { idx, .. } => *idx -= start,
+        Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } => rebase_columns(expr, start),
+        Expr::Binary { left, right, .. } => {
+            rebase_columns(left, start);
+            rebase_columns(right, start);
+        }
+    }
+}
+
 /// 找 `col = 常量` 里的常量。两侧都认（`1 = id` 等价于 `id = 1`）。
 fn const_eq(preds: &[Expr], target: usize) -> Option<Value> {
     for p in preds {
@@ -1089,11 +1084,19 @@ fn flip(op: BinOp) -> BinOp {
 /// 把常量归一成列的类型（`INT` 常量写进 `REAL` 列时必须先转成 REAL，
 /// 否则编码出来的标签不同，索引比的是 `01…` 而存的是 `02…`，点查会静默漏行）。
 fn coerce_to(v: Value, ty: DataType) -> Option<Value> {
-    if v.is_null() {
-        // `col = NULL` 恒为 UNKNOWN，拿它去定位索引只会白扫一段区间
-        return None;
+    match (&v, ty) {
+        (Value::Null, _) => None,
+        (Value::Real(r), _) if r.is_nan() => None,
+        (Value::Int(i), DataType::Real) => {
+            let encoded = Value::Real(*i as f64);
+            (expr::compare(&v, &encoded).ok()? == std::cmp::Ordering::Equal).then_some(encoded)
+        }
+        (Value::Real(r), DataType::Int) => {
+            let encoded = Value::Int(*r as i64);
+            (expr::compare(&v, &encoded).ok()? == std::cmp::Ordering::Equal).then_some(encoded)
+        }
+        _ => coerce(v, ty).ok(),
     }
-    coerce(v, ty).ok()
 }
 
 fn is_count(e: &AstExpr) -> bool {
@@ -1121,7 +1124,7 @@ fn labels(scope: &Scope) -> Vec<String> {
 }
 
 /// `ORDER BY <别名>`：把输出别名还原成它对应的表达式。
-fn alias_binding(e: &AstExpr, items: &SelectItems, scope: &Scope) -> Option<Expr> {
+fn alias_binding<'a>(e: &AstExpr, items: &'a SelectItems) -> Option<&'a AstExpr> {
     let name = match e {
         AstExpr::Column { table: None, name } => name,
         _ => return None,
@@ -1137,15 +1140,7 @@ fn alias_binding(e: &AstExpr, items: &SelectItems, scope: &Scope) -> Option<Expr
         if !alias.eq_ignore_ascii_case(name) {
             continue;
         }
-        // 别名对应的是已绑定的输出列；这里借用 scope 重新解析一次
-        if let AstExpr::Column { table, name } = &it.expr {
-            if let Ok(idx) = scope.find(table.as_deref(), name) {
-                return Some(Expr::Column {
-                    idx,
-                    name: name.clone(),
-                });
-            }
-        }
+        return Some(&it.expr);
     }
     None
 }

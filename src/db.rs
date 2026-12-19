@@ -10,6 +10,7 @@
 //! ```
 
 use std::cell::RefCell;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -18,7 +19,7 @@ use crate::common::error::{DbError, Result};
 use crate::storage::buffer_pool::{BufferPool, BufferPoolStats};
 use crate::storage::pager::{Meta, Pager};
 use crate::wal::log::{Wal, WalStats};
-use crate::wal::record::Record;
+use crate::wal::record::{Record, RecordType};
 use crate::wal::recovery::{recover, RecoveryOutcome};
 
 /// 数据库文件对应的 WAL 文件：`xxx.db` -> `xxx.db.wal`。
@@ -147,8 +148,7 @@ impl Db {
     /// 只设置「当前事务 + 链尾」，不写 BEGIN：原 BEGIN 已经在日志里了。
     pub fn resume_txn(&self, txn_id: u32, last_lsn: u32) -> Result<()> {
         self.with_wal(|wal| {
-            let tail = wal.last_lsn().max(last_lsn);
-            wal.resume_for_rollback(txn_id, tail);
+            wal.resume_for_rollback(txn_id, last_lsn);
             Ok(())
         })
     }
@@ -174,12 +174,19 @@ impl Db {
             )
         };
 
+        let mut file = File::open(path)?;
+        let mut buf = Vec::new();
         let mut out = Vec::new();
         while lsn != 0 {
-            let rec = Wal::read_record_at(&path, base, lsn)?;
-            // 单写者：一条链上只会有一个事务。遇到别人的记录说明链断了，停。
-            if rec.txn_id != txn_id {
-                break;
+            let rec = Wal::read_record_from(&mut file, base, lsn, &mut buf)?;
+            if rec.txn_id != txn_id
+                || rec.prev_lsn >= lsn
+                || (rec.prev_lsn == 0) != (rec.kind == RecordType::Begin)
+            {
+                return Err(DbError::Corruption {
+                    page_id: u32::MAX,
+                    reason: "事务日志链断裂或形成环",
+                });
             }
             lsn = rec.prev_lsn;
             out.push(rec);

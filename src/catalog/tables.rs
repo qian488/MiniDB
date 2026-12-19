@@ -19,7 +19,7 @@
 //! 宁可留下几个孤儿页（空闲链表里迟早会被复用），也不能让一个半成品 catalog
 //! 把整个库判死。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::btree::tree::BTree;
 use crate::common::error::{DbError, Result};
@@ -136,6 +136,8 @@ pub struct Catalog {
     sys_indexes: TableHeap,
     next_table_id: i64,
     next_index_id: i64,
+    /// 已删除目录项对应的页，在 DDL 提交之后释放。
+    pending_free: Vec<u32>,
 }
 
 impl Catalog {
@@ -160,10 +162,7 @@ impl Catalog {
                 Some(Value::Text(s)) => s.clone(),
                 _ => return Err(bad("系统表的 name 不是 TEXT")),
             };
-            let page = as_int(t.values.get(3), "first_page")? as u32;
-            if page == 0 {
-                return Err(bad("系统表登记的 first_page 为 0"));
-            }
+            let page = as_page_id(t.values.get(3), pool.page_count())?;
             rows.push((name, page));
             Ok(())
         })?;
@@ -210,6 +209,7 @@ impl Catalog {
             sys_indexes,
             next_table_id: 4,
             next_index_id: 1,
+            pending_free: Vec::new(),
         };
         cat.ensure_system_columns(pool)?;
         cat.load(pool)?;
@@ -225,19 +225,25 @@ impl Catalog {
             (3, SYS_INDEXES, sys_indexes_schema()),
         ];
         for (table_id, _name, schema) in wanted {
-            let mut present = 0usize;
+            let mut present = vec![false; schema.len()];
             let cols_schema = sys_columns_schema();
             self.sys_columns.scan(pool, |_rid, bytes| {
                 let t = Tuple::decode(&cols_schema, bytes)?;
                 if matches!(t.values.first(), Some(Value::Int(v)) if *v == table_id) {
-                    present += 1;
+                    let idx = as_int(t.values.get(1), "系统列的 col_idx 不是 INT")?;
+                    let idx = usize::try_from(idx).map_err(|_| bad("系统列号非法"))?;
+                    let seen = present.get_mut(idx).ok_or_else(|| bad("系统列号越界"))?;
+                    if *seen {
+                        return Err(bad("重复的系统列定义"));
+                    }
+                    *seen = true;
                 }
                 Ok(())
             })?;
-            if present >= schema.len() {
-                continue;
-            }
             for (i, col) in schema.columns().iter().enumerate() {
+                if present[i] {
+                    continue;
+                }
                 let tuple = Tuple::new(vec![
                     Value::Int(table_id),
                     Value::Int(i as i64),
@@ -278,13 +284,13 @@ impl Catalog {
         let mut table_rows: Vec<(i64, String, u32, i64)> = Vec::new();
         self.sys_tables.scan(pool, |_rid, bytes| {
             let t = Tuple::decode(&tables_schema, bytes)?;
-            let id = as_int(t.values.first(), "table_id")?;
+            let id = as_int(t.values.first(), "系统表的 table_id 不是 INT")?;
             let name = match t.values.get(1) {
                 Some(Value::Text(s)) => s.clone(),
                 _ => return Err(bad("系统表的 name 不是 TEXT")),
             };
-            let first_page = as_int(t.values.get(3), "first_page")? as u32;
-            let next_row_id = as_int(t.values.get(4), "next_row_id")?;
+            let first_page = as_page_id(t.values.get(3), pool.page_count())?;
+            let next_row_id = as_int(t.values.get(4), "系统表的 next_row_id 不是 INT")?;
             table_rows.push((id, name, first_page, next_row_id));
             Ok(())
         })?;
@@ -294,16 +300,17 @@ impl Catalog {
         let mut col_rows: HashMap<i64, Vec<(i64, Column)>> = HashMap::new();
         self.sys_columns.scan(pool, |_rid, bytes| {
             let t = Tuple::decode(&cols_schema, bytes)?;
-            let table_id = as_int(t.values.first(), "table_id")?;
-            let col_idx = as_int(t.values.get(1), "col_idx")?;
+            let table_id = as_int(t.values.first(), "系统列的 table_id 不是 INT")?;
+            let col_idx = as_int(t.values.get(1), "系统列的 col_idx 不是 INT")?;
             let name = match t.values.get(2) {
                 Some(Value::Text(s)) => s.clone(),
                 _ => return Err(bad("系统列的 name 不是 TEXT")),
             };
-            let ty_tag = as_int(t.values.get(3), "ty")? as u8;
+            let ty_tag = u8::try_from(as_int(t.values.get(3), "系统列的 ty 不是 INT")?)
+                .map_err(|_| bad("系统列的类型标签非法"))?;
             let ty = DataType::from_tag(ty_tag).ok_or_else(|| bad("系统列的类型标签非法"))?;
-            let not_null = as_int(t.values.get(4), "not_null")? != 0;
-            let is_pk = as_int(t.values.get(5), "is_pk")? != 0;
+            let not_null = as_int(t.values.get(4), "系统列的 not_null 不是 INT")? != 0;
+            let is_pk = as_int(t.values.get(5), "系统列的 is_pk 不是 INT")? != 0;
             let mut col = Column::new(name, ty);
             col.not_null = not_null || is_pk;
             col.primary_key = is_pk;
@@ -312,7 +319,14 @@ impl Catalog {
         })?;
 
         table_rows.sort_by_key(|(id, ..)| *id);
+        let mut table_names = HashSet::new();
         for (table_id, name, first_page, next_row_id) in table_rows {
+            if table_id <= 0
+                || self.heaps.contains_key(&table_id)
+                || !table_names.insert(name.to_ascii_lowercase())
+            {
+                return Err(bad("系统表中存在非法或重复的表定义"));
+            }
             let mut cols = col_rows.remove(&table_id).ok_or({
                 DbError::Corruption {
                     page_id: 0,
@@ -338,7 +352,9 @@ impl Catalog {
                 first_page,
                 next_row_id,
             });
-            self.next_table_id = self.next_table_id.max(table_id + 1);
+            self.next_table_id = self
+                .next_table_id
+                .max(table_id.checked_add(1).ok_or_else(|| bad("表号耗尽"))?);
         }
 
         // 2) 索引（一列一行，按 seq 排序后拼成列列表）
@@ -346,28 +362,36 @@ impl Catalog {
         let mut acc: HashMap<i64, IndexAccum> = HashMap::new();
         self.sys_indexes.scan(pool, |_rid, bytes| {
             let t = Tuple::decode(&idx_schema, bytes)?;
-            let index_id = as_int(t.values.first(), "index_id")?;
-            let table_id = as_int(t.values.get(1), "table_id")?;
+            let index_id = as_int(t.values.first(), "系统索引的 index_id 不是 INT")?;
+            let table_id = as_int(t.values.get(1), "系统索引的 table_id 不是 INT")?;
             let name = match t.values.get(2) {
                 Some(Value::Text(s)) => s.clone(),
                 _ => return Err(bad("索引名不是 TEXT")),
             };
-            let seq = as_int(t.values.get(3), "seq")?;
-            let col_idx = as_int(t.values.get(4), "col_idx")?;
-            let unique = as_int(t.values.get(5), "is_unique")? != 0;
-            let anchor = as_int(t.values.get(6), "root_page")? as u32;
+            let seq = as_int(t.values.get(3), "系统索引的 seq 不是 INT")?;
+            let col_idx = as_int(t.values.get(4), "系统索引的 col_idx 不是 INT")?;
+            let unique = as_int(t.values.get(5), "系统索引的 is_unique 不是 INT")? != 0;
+            let anchor = as_page_id(t.values.get(6), pool.page_count())?;
+            if index_id <= 0 {
+                return Err(bad("索引号非法"));
+            }
             let e = acc.entry(index_id).or_insert_with(|| IndexAccum {
                 table_id,
-                name,
+                name: name.clone(),
                 unique,
                 anchor,
                 cols: Vec::new(),
             });
+            if e.table_id != table_id || e.name != name || e.unique != unique || e.anchor != anchor
+            {
+                return Err(bad("同一索引的目录记录不一致"));
+            }
             e.cols.push((seq, col_idx));
             Ok(())
         })?;
 
         let mut loaded: Vec<IndexMeta> = Vec::new();
+        let mut index_names = HashSet::new();
         for (index_id, acc) in acc {
             let IndexAccum {
                 table_id,
@@ -386,14 +410,23 @@ impl Catalog {
                         reason: "索引指向不存在的表",
                     })?;
             let mut columns = Vec::with_capacity(cols.len());
-            for (_, col_idx) in cols {
+            for (expected, (seq, col_idx)) in cols.into_iter().enumerate() {
+                if seq != expected as i64 {
+                    return Err(bad("索引列的 seq 不连续"));
+                }
                 if col_idx < 0 || col_idx as usize >= table.schema.len() {
                     return Err(DbError::Corruption {
                         page_id: 0,
                         reason: "索引列号越界",
                     });
                 }
+                if columns.contains(&(col_idx as usize)) {
+                    return Err(bad("索引列重复"));
+                }
                 columns.push(col_idx as usize);
+            }
+            if !index_names.insert(name.to_ascii_lowercase()) {
+                return Err(bad("索引名重复"));
             }
             loaded.push(IndexMeta {
                 index_id,
@@ -403,7 +436,9 @@ impl Catalog {
                 unique,
                 anchor_page,
             });
-            self.next_index_id = self.next_index_id.max(index_id + 1);
+            self.next_index_id = self
+                .next_index_id
+                .max(index_id.checked_add(1).ok_or_else(|| bad("索引号耗尽"))?);
         }
         loaded.sort_by_key(|i| i.index_id);
         self.indexes = loaded;
@@ -461,8 +496,11 @@ impl Catalog {
             return Err(DbError::AlreadyExists(name.to_string()));
         }
 
-        let heap = TableHeap::create(pool)?;
         let table_id = self.next_table_id;
+        let next_id = table_id
+            .checked_add(1)
+            .ok_or_else(|| DbError::Unsupported("表号耗尽".into()))?;
+        let heap = TableHeap::create(pool)?;
         let first_page = heap.first_page();
 
         // 先落元数据再改内存：元数据写失败时内存不会出现「磁盘上没有的表」
@@ -481,7 +519,7 @@ impl Catalog {
             self.sys_columns.insert(pool, &bytes)?;
         }
 
-        self.next_table_id += 1;
+        self.next_table_id = next_id;
         self.heaps.insert(table_id, heap);
         self.tables.push(TableMeta {
             table_id,
@@ -510,13 +548,20 @@ impl Catalog {
         let table = self
             .table_by_id(table_id)
             .ok_or_else(|| DbError::NotFound(format!("表 #{table_id}")))?;
+        let mut seen = HashSet::new();
         for c in &columns {
             if *c >= table.schema.len() {
                 return Err(DbError::Internal("索引列号越界"));
             }
+            if !seen.insert(*c) {
+                return Err(DbError::Unsupported("索引列重复".into()));
+            }
         }
 
         let index_id = self.next_index_id;
+        let next_id = index_id
+            .checked_add(1)
+            .ok_or_else(|| DbError::Unsupported("索引号耗尽".into()))?;
         let tree = BTree::create(pool, index_id)?;
         let anchor_page = tree.anchor_page();
 
@@ -535,7 +580,7 @@ impl Catalog {
             self.sys_indexes.insert(pool, &bytes)?;
         }
 
-        self.next_index_id += 1;
+        self.next_index_id = next_id;
         self.indexes.push(IndexMeta {
             index_id,
             table_id,
@@ -548,6 +593,11 @@ impl Catalog {
     }
 
     pub fn drop_index(&mut self, pool: &BufferPool, name: &str) -> Result<()> {
+        self.drop_index_deferred(pool, name)?;
+        self.reclaim_dropped_pages(pool)
+    }
+
+    pub(crate) fn drop_index_deferred(&mut self, pool: &BufferPool, name: &str) -> Result<()> {
         let meta = self
             .index(name)
             .cloned()
@@ -557,15 +607,21 @@ impl Catalog {
                 "主键索引不能单独删除（随表删除）".into(),
             ));
         }
-        self.delete_sys_rows_where_index(pool, meta.index_id)?;
         let tree = BTree::open(pool, meta.index_id, meta.anchor_page)?;
-        tree.free_all_pages(pool)?;
+        let pages = tree.page_ids(pool)?;
+        self.delete_sys_rows_where_index(pool, meta.index_id)?;
         self.indexes.retain(|i| i.index_id != meta.index_id);
+        self.pending_free.extend(pages);
         Ok(())
     }
 
-    /// 删表：先删索引树，再释放堆页链，最后清 catalog 里的记录。
+    /// 删表（直接调用者没有 SQL 会话事务）。
     pub fn drop_table(&mut self, pool: &BufferPool, name: &str) -> Result<()> {
+        self.drop_table_deferred(pool, name)?;
+        self.reclaim_dropped_pages(pool)
+    }
+
+    pub(crate) fn drop_table_deferred(&mut self, pool: &BufferPool, name: &str) -> Result<()> {
         let meta = self
             .table(name)
             .cloned()
@@ -580,15 +636,14 @@ impl Catalog {
             .filter(|i| i.table_id == meta.table_id)
             .cloned()
             .collect();
+        let mut pages = Vec::new();
         for idx in &idxs {
             let tree = BTree::open(pool, idx.index_id, idx.anchor_page)?;
-            tree.free_all_pages(pool)?;
+            pages.extend(tree.page_ids(pool)?);
         }
 
         if let Some(heap) = self.heaps.get(&meta.table_id) {
-            for page_id in heap.page_ids(pool)? {
-                pool.free_page(page_id)?;
-            }
+            pages.extend(heap.page_ids(pool)?);
         }
 
         // 清理系统表里的记录（先收集 rid 再删，避免在同一页上边扫边写）
@@ -597,6 +652,15 @@ impl Catalog {
         self.heaps.remove(&meta.table_id);
         self.indexes.retain(|i| i.table_id != meta.table_id);
         self.tables.retain(|t| t.table_id != meta.table_id);
+        self.pending_free.extend(pages);
+        Ok(())
+    }
+
+    pub(crate) fn reclaim_dropped_pages(&mut self, pool: &BufferPool) -> Result<()> {
+        while let Some(&page_id) = self.pending_free.last() {
+            pool.free_page(page_id)?;
+            self.pending_free.pop();
+        }
         Ok(())
     }
 
@@ -688,25 +752,26 @@ impl SysTable {
     }
 }
 
-fn as_int(v: Option<&Value>, field: &str) -> Result<i64> {
+fn as_int(v: Option<&Value>, field: &'static str) -> Result<i64> {
     match v {
         Some(Value::Int(i)) => Ok(*i),
         _ => Err(DbError::Corruption {
             page_id: 0,
-            reason: leak_str(format!("系统表字段 {field} 不是 INT")),
+            reason: field,
         }),
     }
 }
 
-fn bad(reason: &'static str) -> DbError {
-    DbError::Corruption { page_id: 0, reason }
+fn as_page_id(v: Option<&Value>, page_count: u32) -> Result<u32> {
+    let id = u32::try_from(as_int(v, "系统表页号不是 INT")?).map_err(|_| bad("系统表页号非法"))?;
+    if id == 0 || id >= page_count {
+        return Err(bad("系统表页号越界"));
+    }
+    Ok(id)
 }
 
-/// `DbError::Corruption.reason` 是 `&'static str`，而字段名是运行时拼出来的。
-/// 类型标签/字段名只有有限几种，用 Box::leak 换静态生命周期是可接受的
-/// （每条错误最多泄漏几十字节，且只发生在磁盘内容损坏的错误路径上）。
-fn leak_str(s: String) -> &'static str {
-    Box::leak(s.into_boxed_str())
+fn bad(reason: &'static str) -> DbError {
+    DbError::Corruption { page_id: 0, reason }
 }
 
 #[cfg(test)]
@@ -763,6 +828,34 @@ mod tests {
             drop(cat);
             pool.flush_all().unwrap();
             let _ = path;
+        });
+    }
+
+    #[test]
+    fn bootstrap_repairs_only_missing_system_columns() {
+        with_pool("partial_boot", |pool, _| {
+            let cat = Catalog::open(pool).unwrap();
+            let schema = sys_columns_schema();
+            let mut victim = None;
+            cat.sys_columns
+                .scan(pool, |rid, bytes| {
+                    let tuple = Tuple::decode(&schema, bytes)?;
+                    if tuple.values[0] == Value::Int(2) && tuple.values[1] == Value::Int(1) {
+                        victim = Some(rid);
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            cat.sys_columns.delete(pool, victim.unwrap(), 0).unwrap();
+            drop(cat);
+
+            let repaired = Catalog::open(pool).unwrap();
+            assert_eq!(repaired.table(SYS_COLUMNS).unwrap().schema, schema);
+            let count = repaired.sys_columns.scan(pool, |_, _| Ok(())).unwrap();
+            assert_eq!(
+                count,
+                sys_tables_schema().len() + schema.len() + sys_indexes_schema().len()
+            );
         });
     }
 

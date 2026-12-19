@@ -1,7 +1,7 @@
 //! Buffer pool：页缓存、pin 计数、CLOCK 淘汰（DESIGN §4）。
 //!
 //! 设计取舍（与 DESIGN §4 原始签名略有调整，已同步文档）：
-//! - 帧数据用 `Rc<RefCell<Frame>>` 持有，`fetch` 返回的 `PageGuard` 只克隆这个 `Rc`。
+//! - 帧数据用 `Rc<Frame>` 持有，`fetch` 返回的 `PageGuard` 只克隆这个 `Rc`。
 //!   好处是**可以同时持有多个 guard**（B+Tree 分裂需要父页 + 子页同时可见），
 //!   且不需要 unsafe。代价是 `BufferPool` 不是 `Send`——本库 M6 之前是单线程模型，
 //!   真要并发读写时再换 `Arc<Mutex<Frame>>` 并重做 latch 协议。
@@ -35,28 +35,40 @@ pub struct BufferPoolStats {
 }
 
 struct Frame {
-    page: Option<Page>,
-    page_id: u32,
-    pin_count: u16,
-    dirty: bool,
-    ref_bit: bool,
+    page: RefCell<Option<(u32, Page)>>,
+    pin_count: Cell<usize>,
+    dirty: Cell<bool>,
+    ref_bit: Cell<bool>,
 }
 
 impl Frame {
     fn empty() -> Self {
         Frame {
-            page: None,
-            page_id: 0,
-            pin_count: 0,
-            dirty: false,
-            ref_bit: false,
+            page: RefCell::new(None),
+            pin_count: Cell::new(0),
+            dirty: Cell::new(false),
+            ref_bit: Cell::new(false),
         }
+    }
+
+    fn install(&self, page_id: u32, page: Page, dirty: bool) {
+        *self.page.borrow_mut() = Some((page_id, page));
+        self.pin_count.set(1);
+        self.dirty.set(dirty);
+        self.ref_bit.set(true);
+    }
+
+    fn clear(&self) {
+        *self.page.borrow_mut() = None;
+        self.dirty.set(false);
+        self.ref_bit.set(false);
     }
 }
 
 struct Inner {
     pager: Pager,
-    frames: Vec<Rc<RefCell<Frame>>>,
+    frames: Vec<Rc<Frame>>,
+    empty_frames: Vec<usize>,
     page_table: HashMap<u32, usize>,
     clock: usize,
     stats: BufferPoolStats,
@@ -74,7 +86,7 @@ pub struct BufferPool {
 
 /// 页句柄。`Drop` 时自动减少 pin 计数；通过 `page_mut()` 修改会自动标脏。
 pub struct PageGuard {
-    frame: Rc<RefCell<Frame>>,
+    frame: Rc<Frame>,
     page_id: u32,
 }
 
@@ -84,31 +96,25 @@ impl PageGuard {
     }
 
     pub fn page(&self) -> Ref<'_, Page> {
-        Ref::map(self.frame.borrow(), |f| {
-            f.page
-                .as_ref()
-                .expect("页帧已被驱逐：不应发生（pin 期间不可淘汰）")
+        Ref::map(self.frame.page.borrow(), |page| {
+            &page.as_ref().expect("pin 期间不可淘汰").1
         })
     }
 
     /// 取得可变引用并标脏。注意：持有返回值期间不要再对本 guard 调用 `page()`。
     pub fn page_mut(&self) -> RefMut<'_, Page> {
-        {
-            let mut f = self.frame.borrow_mut();
-            f.dirty = true;
-        }
-        RefMut::map(self.frame.borrow_mut(), |f| {
-            f.page.as_mut().expect("页帧已被驱逐：不应发生")
-        })
+        let page = self.frame.page.borrow_mut();
+        self.mark_dirty();
+        RefMut::map(page, |page| &mut page.as_mut().expect("pin 期间不可淘汰").1)
     }
 
     /// 只标脏不取引用（例如整页由 WAL 重放写入后）。
     pub fn mark_dirty(&self) {
-        self.frame.borrow_mut().dirty = true;
+        self.frame.dirty.set(true);
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.frame.borrow().dirty
+        self.frame.dirty.get()
     }
 }
 
@@ -116,20 +122,14 @@ impl std::fmt::Debug for PageGuard {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PageGuard")
             .field("page_id", &self.page_id)
-            .field("dirty", &self.frame.borrow().dirty)
+            .field("dirty", &self.is_dirty())
             .finish()
     }
 }
 
 impl Drop for PageGuard {
     fn drop(&mut self) {
-        // 用 try_borrow_mut：若调用方仍持有 RefMut 而 guard 先 drop，宁可漏减 pin
-        // 也不要在这里 panic（Drop 中 panic 会直接 abort 进程）。
-        if let Ok(mut f) = self.frame.try_borrow_mut() {
-            if f.pin_count > 0 {
-                f.pin_count -= 1;
-            }
-        }
+        self.frame.pin_count.set(self.frame.pin_count.get() - 1);
     }
 }
 
@@ -144,10 +144,9 @@ impl BufferPool {
         let wal = pager.wal();
         let inner = Inner {
             pager,
-            frames: (0..frames)
-                .map(|_| Rc::new(RefCell::new(Frame::empty())))
-                .collect(),
-            page_table: HashMap::new(),
+            frames: (0..frames).map(|_| Rc::new(Frame::empty())).collect(),
+            empty_frames: (0..frames).rev().collect(),
+            page_table: HashMap::with_capacity(frames),
             clock: 0,
             stats: BufferPoolStats::default(),
         };
@@ -202,46 +201,47 @@ impl BufferPool {
     /// 分配新页并 pin 住（初始即标脏，保证最终落盘）。
     pub fn new_page(&self, page_type: PageType) -> Result<(u32, PageGuard)> {
         let mut inner = self.inner.borrow_mut();
-        let (page_id, page) = inner.pager.allocate_page(page_type)?;
-
-        let idx = match inner.frames.iter().position(|f| f.borrow().page.is_none()) {
-            Some(i) => i,
-            None => match evict_one(&mut inner, self.wal.as_ref()) {
-                Ok(i) => i,
-                Err(err) => {
-                    // 页已经分配并写进 META，淘汰失败时必须还回去，否则留下孤儿页
-                    let _ = inner.pager.free_page(page_id);
-                    return Err(err);
-                }
-            },
+        let idx = take_frame(&mut inner, self.wal.as_ref())?;
+        let (page_id, page) = match inner.pager.allocate_page(page_type) {
+            Ok(allocated) => allocated,
+            Err(err) => {
+                inner.empty_frames.push(idx);
+                return Err(err);
+            }
         };
-        inner.frames[idx] = Rc::new(RefCell::new(Frame {
-            page: Some(page),
-            page_id,
-            pin_count: 1,
-            dirty: true,
-            ref_bit: true,
-        }));
-        inner.page_table.insert(page_id, idx);
-
         let frame = inner.frames[idx].clone();
-        drop(inner);
+        frame.install(page_id, page, true);
+        inner.page_table.insert(page_id, idx);
         Ok((page_id, PageGuard { frame, page_id }))
     }
 
-    /// 释放页：先从缓存移除，再交还 pager（挂空闲链表）。页若被 pin 住则报错。
+    /// 释放页并使缓存失效。页若被 pin 住则报错。
     pub fn free_page(&self, page_id: u32) -> Result<()> {
         let mut inner = self.inner.borrow_mut();
-        if let Some(idx) = inner.page_table.remove(&page_id) {
-            let pinned = inner.frames[idx].borrow().pin_count > 0;
-            if pinned {
-                inner.page_table.insert(page_id, idx);
-                return Err(DbError::Internal("释放仍被 pin 住的页"));
-            }
-            inner.frames[idx].borrow_mut().page = None;
-            inner.frames[idx] = Rc::new(RefCell::new(Frame::empty()));
+        let idx = inner.page_table.get(&page_id).copied();
+        if idx.is_some_and(|idx| inner.frames[idx].pin_count.get() > 0) {
+            return Err(DbError::Internal("释放仍被 pin 住的页"));
         }
-        inner.pager.free_page(page_id)
+        let page_type = match idx {
+            Some(idx) => inner.frames[idx]
+                .page
+                .borrow()
+                .as_ref()
+                .expect("缓存帧存在")
+                .1
+                .page_type()?,
+            None => inner.pager.read_page(page_id)?.page_type()?,
+        };
+        if page_type == PageType::Free {
+            return Err(DbError::Internal("不能重复释放空闲页"));
+        }
+        inner.pager.free_page(page_id)?;
+        if let Some(idx) = idx {
+            inner.page_table.remove(&page_id);
+            inner.frames[idx].clear();
+            inner.empty_frames.push(idx);
+        }
+        Ok(())
     }
 
     /// 把所有脏页写回并 fsync。
@@ -253,37 +253,7 @@ impl BufferPool {
     ///    这个函数会在 `Drop` 里被调用，Drop 中 panic 会直接 abort 进程。
     pub fn flush_all(&self) -> Result<()> {
         let mut inner = self.inner.borrow_mut();
-
-        let mut pending: Vec<(usize, u32, Page)> = Vec::new();
-        for (idx, frame) in inner.frames.iter().enumerate() {
-            let f = match frame.try_borrow() {
-                Ok(f) => f,
-                Err(_) => {
-                    return Err(DbError::Internal(
-                        "flush_all 期间存在活跃的页借用（请先释放 page()/page_mut()）",
-                    ))
-                }
-            };
-            if !f.dirty {
-                continue;
-            }
-            match f.page.as_ref() {
-                // TODO(M3): 写回前需确保 WAL 已 fsync 到 page_lsn（DESIGN §5.2 规则 1）
-                Some(page) => pending.push((idx, f.page_id, page.clone())),
-                None => {
-                    drop(f);
-                    inner.frames[idx].borrow_mut().dirty = false;
-                }
-            }
-        }
-
-        for (idx, page_id, page) in pending {
-            persist_page(self.wal.as_ref(), &mut inner.pager, page_id, &page)?;
-            inner.stats.writes += 1;
-            if let Ok(mut f) = inner.frames[idx].try_borrow_mut() {
-                f.dirty = false;
-            }
-        }
+        write_dirty_pages(&mut inner, self.wal.as_ref())?;
         inner.pager.flush()
     }
 
@@ -307,9 +277,8 @@ impl BufferPool {
                 .map_err(|_| DbError::Internal("WAL 正被占用，无法 checkpoint"))?;
             wal.flush_all()?;
         }
-        self.flush_all()?;
-
         let mut inner = self.inner.borrow_mut();
+        write_dirty_pages(&mut inner, self.wal.as_ref())?;
         if let Some(next) = next_txn_id {
             if inner.pager.meta().next_txn_id != next {
                 inner.pager.meta_mut().next_txn_id = next;
@@ -360,7 +329,7 @@ impl BufferPool {
             .borrow()
             .frames
             .iter()
-            .filter(|f| f.borrow().pin_count > 0)
+            .filter(|f| f.pin_count.get() > 0)
             .count()
     }
 
@@ -369,9 +338,9 @@ impl BufferPool {
 
         if let Some(&idx) = inner.page_table.get(&page_id) {
             inner.stats.hits += 1;
-            let mut f = inner.frames[idx].borrow_mut();
-            f.ref_bit = true;
-            f.pin_count += 1;
+            let f = &inner.frames[idx];
+            f.ref_bit.set(true);
+            f.pin_count.set(f.pin_count.get() + 1);
             return Ok(idx);
         }
 
@@ -379,17 +348,8 @@ impl BufferPool {
         let page = inner.pager.read_page(page_id)?;
         inner.stats.reads += 1;
 
-        let idx = match inner.frames.iter().position(|f| f.borrow().page.is_none()) {
-            Some(i) => i,
-            None => evict_one(&mut inner, self.wal.as_ref())?,
-        };
-        inner.frames[idx] = Rc::new(RefCell::new(Frame {
-            page: Some(page),
-            page_id,
-            pin_count: 1,
-            dirty: false,
-            ref_bit: true,
-        }));
+        let idx = take_frame(&mut inner, self.wal.as_ref())?;
+        inner.frames[idx].install(page_id, page, false);
         inner.page_table.insert(page_id, idx);
         Ok(idx)
     }
@@ -425,6 +385,41 @@ fn persist_page(
     pager.write_page(page_id, page)
 }
 
+fn write_dirty_pages(inner: &mut Inner, wal: Option<&Rc<RefCell<Wal>>>) -> Result<()> {
+    // 先检查借用状态，再写页；按页号顺序写可以减少文件扩展时的填洞。
+    let mut dirty = Vec::new();
+    for frame in &inner.frames {
+        let page = frame
+            .page
+            .try_borrow()
+            .map_err(|_| DbError::Internal("写回期间存在活跃的页借用（请先释放 page_mut()）"))?;
+        if frame.dirty.get() {
+            if let Some((page_id, _)) = page.as_ref() {
+                dirty.push((*page_id, page, frame));
+            }
+        }
+    }
+    dirty.sort_unstable_by_key(|(page_id, _, _)| *page_id);
+    for (page_id, page, frame) in dirty {
+        persist_page(
+            wal,
+            &mut inner.pager,
+            page_id,
+            &page.as_ref().expect("已检查脏页存在").1,
+        )?;
+        inner.stats.writes += 1;
+        frame.dirty.set(false);
+    }
+    Ok(())
+}
+
+fn take_frame(inner: &mut Inner, wal: Option<&Rc<RefCell<Wal>>>) -> Result<usize> {
+    match inner.empty_frames.pop() {
+        Some(idx) => Ok(idx),
+        None => evict_one(inner, wal),
+    }
+}
+
 /// CLOCK 淘汰：扫描最多两圈，跳过被 pin 的帧，第二圈清引用位后重扫。
 fn evict_one(inner: &mut Inner, wal: Option<&Rc<RefCell<Wal>>>) -> Result<usize> {
     let n = inner.frames.len();
@@ -432,61 +427,31 @@ fn evict_one(inner: &mut Inner, wal: Option<&Rc<RefCell<Wal>>>) -> Result<usize>
         let idx = inner.clock;
         inner.clock = (idx + 1) % n;
 
-        let (is_empty, pinned, ref_bit) = {
-            let f = inner.frames[idx].borrow();
-            (f.page.is_none(), f.pin_count > 0, f.ref_bit)
-        };
-        if is_empty {
-            return Ok(idx);
-        }
-        if pinned {
+        let frame = &inner.frames[idx];
+        if frame.pin_count.get() > 0 {
             continue;
         }
-        if ref_bit {
-            inner.frames[idx].borrow_mut().ref_bit = false;
+        if frame.ref_bit.replace(false) {
             continue;
         }
 
-        let (page_id, dirty, page) = {
-            let mut f = inner.frames[idx].borrow_mut();
-            (f.page_id, f.dirty, f.page.take())
-        };
-
-        if dirty {
-            if let Some(page) = page {
-                // 规则 1：先把 page_lsn 对应的日志刷到磁盘，再写数据页
-                if let Err(err) = persist_page(wal, &mut inner.pager, page_id, &page) {
-                    // 写回失败：把页放回帧里，避免内存中的修改凭空消失
-                    inner.frames[idx].borrow_mut().page = Some(page);
-                    return Err(err);
-                }
+        let page_id = {
+            let cached = frame.page.borrow();
+            let (page_id, page) = cached.as_ref().expect("空帧由 empty_frames 提供");
+            if frame.dirty.get() {
+                persist_page(wal, &mut inner.pager, *page_id, page)?;
                 inner.stats.writes += 1;
-            } else {
-                inner.page_table.remove(&page_id);
-                inner.stats.evictions += 1;
-                reset_frame(&inner.frames[idx]);
-                return Ok(idx);
             }
-        }
-
+            *page_id
+        };
         inner.page_table.remove(&page_id);
         inner.stats.evictions += 1;
-        reset_frame(&inner.frames[idx]);
+        frame.clear();
         return Ok(idx);
     }
     Err(DbError::Internal(
         "buffer pool 的所有帧都被 pin 住，无法淘汰（请检查是否有 guard 未释放）",
     ))
-}
-
-/// 显式清空帧状态。不要依赖「调用方随后整体替换 Frame」这个隐式约定，
-/// 否则将来复用 `evict_one` 的返回值会读到上一位租客的 page_id/dirty。
-fn reset_frame(frame: &Rc<RefCell<Frame>>) {
-    let mut f = frame.borrow_mut();
-    f.page = None;
-    f.page_id = 0;
-    f.dirty = false;
-    f.pin_count = 0;
 }
 
 #[cfg(test)]
@@ -624,6 +589,13 @@ mod tests {
         assert!(pool.free_page(pid).is_err());
         drop(guard);
         pool.free_page(pid).unwrap();
+        assert!(pool.free_page(pid).is_err(), "重复释放不能产生空闲链环");
+        let (reused, guard) = pool.new_page(PageType::Heap).unwrap();
+        assert_eq!(reused, pid);
+        drop(guard);
+        let (next, guard) = pool.new_page(PageType::Heap).unwrap();
+        assert_ne!(next, pid);
+        drop(guard);
         drop(pool);
         cleanup(&path);
     }
@@ -710,6 +682,23 @@ mod tests {
 
         drop(ga);
         drop(gb);
+        drop(pool);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn dropping_second_guard_during_mutable_borrow_releases_pin() {
+        let path = temp_path("shared_pin");
+        let pool = open_pool(&path, 8);
+        let (id, guard) = pool.new_page(PageType::Heap).unwrap();
+        let second = pool.fetch(id).unwrap();
+        let mut page = guard.page_mut();
+        drop(second);
+        page.insert_record(b"hello").unwrap();
+        drop(page);
+        drop(guard);
+        assert_eq!(pool.pinned_frames(), 0);
+        pool.free_page(id).unwrap();
         drop(pool);
         cleanup(&path);
     }

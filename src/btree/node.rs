@@ -85,6 +85,9 @@ fn split_entry(bytes: &[u8]) -> Result<(&[u8], Rid, &[u8])> {
         return Err(corrupt("条目太短"));
     }
     let key_len = u16::from_le_bytes([bytes[0], bytes[1]]) as usize;
+    if key_len > MAX_KEY_SIZE {
+        return Err(corrupt("条目键长度超过上限"));
+    }
     let key_end = 2 + key_len;
     if bytes.len() < key_end + 6 {
         return Err(corrupt("条目长度不足"));
@@ -172,16 +175,21 @@ pub fn entry_at(page: &Page, idx: u16) -> Result<&[u8]> {
 
 /// 叶子二分：返回第一个 `>= entry` 的位置，以及该位置是否正好相等。
 pub fn leaf_lower_bound(page: &Page, entry: &[u8]) -> Result<(u16, bool)> {
+    let (key, rid) = decode_entry(entry)?;
+    let cmp_at = |pos| -> Result<Ordering> {
+        let (other_key, other_rid) = decode_entry(entry_at(page, pos)?)?;
+        Ok(other_key.cmp(key).then_with(|| other_rid.cmp(&rid)))
+    };
     let mut lo = 0u16;
     let mut hi = page.slot_count();
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
-        match cmp_entry(entry_at(page, mid)?, entry) {
+        match cmp_at(mid)? {
             Ordering::Less => lo = mid + 1,
             _ => hi = mid,
         }
     }
-    let exact = lo < page.slot_count() && cmp_entry(entry_at(page, lo)?, entry) == Ordering::Equal;
+    let exact = lo < page.slot_count() && cmp_at(lo)? == Ordering::Equal;
     Ok((lo, exact))
 }
 
@@ -189,6 +197,7 @@ pub fn leaf_lower_bound(page: &Page, entry: &[u8]) -> Result<(u16, bool)> {
 ///
 /// 找不到（target 比第一个分隔键还小）时返回 0，即最左子节点。
 pub fn find_child(page: &Page, entry: &[u8]) -> Result<u16> {
+    let (key, rid) = decode_entry(entry)?;
     let count = page.slot_count();
     if count == 0 {
         return Err(corrupt("内部节点没有任何子节点"));
@@ -198,7 +207,8 @@ pub fn find_child(page: &Page, entry: &[u8]) -> Result<u16> {
     // 二分找「第一个 > entry」的位置，答案就是它左边那一格
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
-        match cmp_entry(entry_at(page, mid)?, entry) {
+        let (other_key, other_rid, _) = decode_internal(entry_at(page, mid)?)?;
+        match other_key.cmp(key).then_with(|| other_rid.cmp(&rid)) {
             Ordering::Greater => hi = mid,
             _ => lo = mid + 1,
         }
@@ -208,6 +218,9 @@ pub fn find_child(page: &Page, entry: &[u8]) -> Result<u16> {
 
 pub fn child_at(page: &Page, idx: u16) -> Result<u32> {
     let (_, _, child) = decode_internal(entry_at(page, idx)?)?;
+    if child == 0 {
+        return Err(corrupt("内部条目指向 META 页"));
+    }
     Ok(child)
 }
 

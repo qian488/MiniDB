@@ -727,8 +727,14 @@ impl TableHeap {
             }
             let next = {
                 let guard = pool.fetch(page_id)?;
-                let n = guard.page().next_page();
-                n
+                let page = guard.page();
+                if page.page_type()? != PageType::Heap {
+                    return Err(DbError::Corruption {
+                        page_id,
+                        reason: "堆表页链中出现了非 HEAP 页",
+                    });
+                }
+                page.next_page()
             };
             page_id = next;
         }

@@ -3,9 +3,8 @@
 //! # 两个扫描算子不是同一种东西
 //!
 //! `SeqScan` 是**流式**的（M8）：它持有 `HeapCursor`，`next()` 一次拉一行，上层
-//! 停（`LIMIT 10`）扫描就停，延迟与表大小无关。`IndexScan` 仍然先物化——它要先
-//! 走完整棵 B+Tree 拿到全部 RID，再逐个回表；物化的是「候选 RID 对应的行」，
-//! 数量由区间宽度决定而不是表大小，所以没有同样的延迟问题。
+//! 停（`LIMIT 10`）扫描就停，延迟与表大小无关。`IndexScan` 先收集 B+Tree
+//! 区间内的候选 RID，再按需逐条回表。
 //!
 //! 两者都实现同一个 `next()`，把 `SeqScan` 从物化换成游标时上层算子一行没改——
 //! 这正是 Volcano 接口的价值（ADR 23 的账单在 M8 结清）。
@@ -13,7 +12,7 @@
 //! # 三处「少干活」的地方
 //!
 //! - `LIMIT n`：读到第 n 行就不再问下游要（`Exec::Limit` 早停）；
-//! - `ORDER BY ... LIMIT n`：截断下推给 `Sort`，只维护 n 行的有序数组（`bounded_sort`）；
+//! - `ORDER BY ... LIMIT n`：截断下推给 `Sort`，只在堆中保留前 offset + n 行；
 //! - `COUNT(*)` 且无 `WHERE`：直接数堆页里的活槽位，连行都不解码（`CountHeap`）。
 //!
 //! # DML 为什么不走 `next()`
@@ -23,6 +22,7 @@
 //! 都背上「可能带 Rid」的负担。
 
 use std::cmp::Ordering;
+use std::collections::BinaryHeap;
 
 use crate::btree::key::encode_key;
 use crate::btree::tree::BTree;
@@ -30,7 +30,7 @@ use crate::catalog::{Catalog, IndexMeta, PK_INDEX_PREFIX};
 use crate::common::error::{DbError, Result};
 use crate::common::rid::Rid;
 use crate::db::Db;
-use crate::exec::expr::{compare_for_sort, Expr};
+use crate::exec::expr::Expr;
 use crate::exec::plan::{Node, Plan};
 use crate::exec::range::{bounds_of, KeyBounds};
 use crate::heap::table_heap::{HeapCursor, TableHeap};
@@ -159,37 +159,45 @@ pub fn execute(
             let heap = catalog
                 .heap(table_id)
                 .ok_or(DbError::Internal("表堆缺失"))?;
-            let mut pairs: Vec<(Rid, Vec<Value>)> = Vec::new();
             let vis = Snapshot::new(db.current_txn(), txns);
+            let tree = BTree::open(pool, idx.index_id, idx.anchor_page)?;
             heap.scan_visible(pool, &vis, |rid, bytes| {
                 let t = Tuple::decode(&meta.schema, bytes)?;
-                pairs.push((rid, t.values));
-                Ok(())
-            })?;
-            let tree = BTree::open(pool, idx.index_id, idx.anchor_page)?;
-            for (rid, values) in pairs {
-                let key = index_key(&idx, &values, &table)?;
+                let key = index_key(&idx, &t.values, &table)?;
                 if unique {
-                    let existing = tree.get(pool, &key)?;
-                    if existing.iter().any(|r| *r != rid) {
-                        return Err(DbError::AlreadyExists(format!(
-                            "唯一索引 {name} 回填失败：键已重复"
-                        )));
-                    }
+                    check_unique_entries(
+                        pool,
+                        heap,
+                        &tree,
+                        &meta.schema,
+                        &idx,
+                        &t.values,
+                        Some(rid),
+                        &vis,
+                    )?;
                 }
                 tree.insert(pool, &key, rid)?;
-            }
+                Ok(())
+            })?;
             Ok(ResultSet::notice(format!(
                 "索引 {name} ON {table} 已创建{}",
                 if unique { "（UNIQUE）" } else { "" }
             )))
         }
         Plan::DropTable { name } => {
-            catalog.drop_table(pool, &name)?;
+            if db.current_txn().is_some() {
+                catalog.drop_table_deferred(pool, &name)?;
+            } else {
+                catalog.drop_table(pool, &name)?;
+            }
             Ok(ResultSet::notice(format!("表 {name} 已删除")))
         }
         Plan::DropIndex { name } => {
-            catalog.drop_index(pool, &name)?;
+            if db.current_txn().is_some() {
+                catalog.drop_index_deferred(pool, &name)?;
+            } else {
+                catalog.drop_index(pool, &name)?;
+            }
             Ok(ResultSet::notice(format!("索引 {name} 已删除")))
         }
         Plan::Explain { inner } => Ok(ResultSet {
@@ -275,9 +283,7 @@ enum Exec<'a> {
         keys: Vec<(Expr, bool)>,
         /// 只保留前 N 行（`ORDER BY ... LIMIT n` 的截断下推，M8）
         cap: Option<usize>,
-        rows: Vec<Vec<Value>>,
-        pos: usize,
-        loaded: bool,
+        rows: Option<std::vec::IntoIter<Vec<Value>>>,
     },
     Limit {
         input: Box<Exec<'a>>,
@@ -400,12 +406,17 @@ impl<'a> Exec<'a> {
                 loaded,
             } => {
                 if !*loaded {
-                    let mut buf = Vec::new();
-                    while let Some(r) = right.next()? {
-                        buf.push(r);
+                    *left_row = left.next()?;
+                    if left_row.is_none() {
+                        return Ok(None);
                     }
-                    *right_rows = buf;
+                    while let Some(r) = right.next()? {
+                        right_rows.push(r);
+                    }
                     *loaded = true;
+                }
+                if right_rows.is_empty() {
+                    return Ok(None);
                 }
                 loop {
                     if left_row.is_none() {
@@ -439,22 +450,11 @@ impl<'a> Exec<'a> {
                 keys,
                 cap,
                 rows,
-                pos,
-                loaded,
             } => {
-                if !*loaded {
-                    if let Some(cap) = *cap {
-                        *rows = bounded_sort(input, keys, cap)?;
-                    } else {
-                        *rows = full_sort(input, keys)?;
-                    }
-                    *loaded = true;
+                if rows.is_none() {
+                    *rows = Some(sort_rows(input, keys, *cap)?.into_iter());
                 }
-                let out = rows.get(*pos).cloned();
-                if out.is_some() {
-                    *pos += 1;
-                }
-                Ok(out)
+                Ok(rows.as_mut().and_then(Iterator::next))
             }
             Exec::Limit {
                 input,
@@ -463,16 +463,16 @@ impl<'a> Exec<'a> {
                 skipped,
                 emitted,
             } => {
+                if let Some(l) = limit {
+                    if *emitted >= *l {
+                        return Ok(None);
+                    }
+                }
                 while *skipped < *offset {
                     if input.next()?.is_none() {
                         return Ok(None);
                     }
                     *skipped += 1;
-                }
-                if let Some(l) = limit {
-                    if *emitted >= *l {
-                        return Ok(None);
-                    }
                 }
                 match input.next()? {
                     None => Ok(None),
@@ -525,92 +525,143 @@ impl<'a> Exec<'a> {
     }
 }
 
-/// 比较两行的排序键。求值错误塞进 `err`——`sort_by` / `binary_search_by` 的
-/// 闭包只能返回 `Ordering`，没有地方放 `Result`。
-fn compare_rows(
-    a: &[Value],
-    b: &[Value],
-    keys: &[(Expr, bool)],
-    err: &mut Option<DbError>,
-) -> Ordering {
-    if err.is_some() {
-        return Ordering::Equal;
-    }
-    for (e, asc) in keys.iter() {
-        let (Ok(va), Ok(vb)) = (e.eval(a), e.eval(b)) else {
-            *err = Some(DbError::Eval("排序键求值失败".into()));
-            return Ordering::Equal;
-        };
-        match compare_for_sort(&va, &vb) {
-            Ok(Ordering::Equal) => continue,
-            Ok(o) => return if *asc { o } else { o.reverse() },
-            Err(e) => {
-                *err = Some(e);
-                return Ordering::Equal;
-            }
+/// 排序表达式由 binder 确定类型，同一列的非 NULL 排序键始终同型。
+#[derive(PartialEq, PartialOrd)]
+enum SortValue<'a> {
+    Null,
+    Int(i64),
+    Real(f64),
+    Bool(bool),
+    Text(&'a str),
+}
+
+impl<'a> From<&'a Value> for SortValue<'a> {
+    fn from(value: &'a Value) -> Self {
+        match value {
+            Value::Null => Self::Null,
+            Value::Int(i) => Self::Int(*i),
+            Value::Real(r) => Self::Real(*r),
+            Value::Bool(b) => Self::Bool(*b),
+            Value::Text(s) => Self::Text(s),
         }
     }
-    Ordering::Equal
 }
 
-fn full_sort(input: &mut Exec<'_>, keys: &[(Expr, bool)]) -> Result<Vec<Vec<Value>>> {
-    let mut buf = Vec::new();
-    while let Some(r) = input.next()? {
-        buf.push(r);
+fn check_sort_value(value: &Value) -> Result<()> {
+    if matches!(value, Value::Real(r) if r.is_nan()) {
+        return Err(DbError::Eval("NaN 不能参与比较".into()));
     }
-    // 排完再抛：顺序已无意义，但错误信息是准确的
-    let mut err: Option<DbError> = None;
-    buf.sort_by(|a, b| compare_rows(a, b, keys, &mut err));
-    match err {
-        Some(e) => Err(e),
-        None => Ok(buf),
+    Ok(())
+}
+
+struct SortRow<'a> {
+    values: Vec<Value>,
+    keys: &'a [(Expr, bool)],
+    computed: Vec<Value>,
+    position: usize,
+}
+
+impl<'a> SortRow<'a> {
+    fn new(values: Vec<Value>, keys: &'a [(Expr, bool)], position: usize) -> Result<Self> {
+        let mut computed = Vec::new();
+        for (expr, _) in keys {
+            match expr {
+                Expr::Column { idx, .. } => {
+                    let value = values
+                        .get(*idx)
+                        .ok_or(DbError::Internal("排序列下标越界"))?;
+                    check_sort_value(value)?;
+                }
+                Expr::Const(value) => check_sort_value(value)?,
+                expr => {
+                    let value = expr.eval(&values)?;
+                    check_sort_value(&value)?;
+                    computed.push(value);
+                }
+            }
+        }
+        Ok(Self {
+            values,
+            keys,
+            computed,
+            position,
+        })
+    }
+
+    fn key_values(&self) -> impl Iterator<Item = (SortValue<'_>, bool)> {
+        let mut computed = self.computed.iter();
+        self.keys.iter().map(move |(expr, asc)| {
+            let value = match expr {
+                Expr::Column { idx, .. } => &self.values[*idx],
+                Expr::Const(value) => value,
+                _ => computed.next().expect("排序表达式已求值"),
+            };
+            (SortValue::from(value), *asc)
+        })
     }
 }
 
-/// 有界排序：只维护「到目前为止最好的 `cap` 行」。
-///
-/// # 为什么值得单独写
-///
-/// `ORDER BY x LIMIT 10` 在 10 万行的表上，完整排序要物化 10 万行再排，
-/// 而这 10 万行里 99990 行从来没被输出过。这里用「有序数组 + 二分插入」把
-/// 内存压到 O(cap)：先和当前最差的一行比，比不过就直接丢（绝大多数行走这条
-/// 分支，只花一次比较）；比得过才二分找位置并插入。
-///
-/// # 相等的键
-///
-/// 落选的是「与边界行完全相等」的那些行。SQL 不保证 ORDER BY 里并列行的顺序，
-/// 所以这里丢掉哪个都合法——但这确实意味着并发之外的场景下，同一张表两次
-/// `LIMIT` 查询也可能返回不同的并列行，这是标准允许的。
-fn bounded_sort(
+impl PartialEq for SortRow<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for SortRow<'_> {}
+
+impl PartialOrd for SortRow<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for SortRow<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        for ((left, asc), (right, _)) in self.key_values().zip(other.key_values()) {
+            let order = left.partial_cmp(&right).expect("排序键已经检查过 NaN");
+            if order != Ordering::Equal {
+                return if asc { order } else { order.reverse() };
+            }
+        }
+        self.position.cmp(&other.position)
+    }
+}
+
+/// 每行的排序键只求值一次。有 LIMIT 时用最大堆保留前 cap 行；
+/// 并列时按输入顺序排列，使截断结果与完整排序一致。
+fn sort_rows(
     input: &mut Exec<'_>,
     keys: &[(Expr, bool)],
-    cap: usize,
+    cap: Option<usize>,
 ) -> Result<Vec<Vec<Value>>> {
-    let mut kept: Vec<Vec<Value>> = Vec::new();
-    if cap == 0 {
-        return Ok(kept); // LIMIT 0：连一行都不用读
-    }
-    let mut err: Option<DbError> = None;
-    while let Some(r) = input.next()? {
-        // 快速拒绝：绝大多数行不该进榜
-        if kept.len() >= cap {
-            let worst = kept.last().expect("cap > 0 且已填满");
-            if compare_rows(&r, worst, keys, &mut err) != Ordering::Less {
-                continue;
+    let mut position = 0;
+    let sorted = if let Some(cap) = cap {
+        if cap == 0 {
+            return Ok(Vec::new());
+        }
+        let mut best = BinaryHeap::new();
+        while let Some(row) = input.next()? {
+            let row = SortRow::new(row, keys, position)?;
+            position += 1;
+            if best.len() < cap {
+                best.push(row);
+            } else if let Some(mut worst) = best.peek_mut() {
+                if row < *worst {
+                    *worst = row;
+                }
             }
         }
-        let at = kept
-            .binary_search_by(|probe| compare_rows(probe, &r, keys, &mut err))
-            .unwrap_or_else(|e| e);
-        kept.insert(at, r);
-        if kept.len() > cap {
-            kept.pop();
+        best.into_sorted_vec()
+    } else {
+        let mut rows = Vec::new();
+        while let Some(row) = input.next()? {
+            rows.push(SortRow::new(row, keys, position)?);
+            position += 1;
         }
-    }
-    match err {
-        Some(e) => Err(e),
-        None => Ok(kept),
-    }
+        rows.sort_unstable();
+        rows
+    };
+    Ok(sorted.into_iter().map(|row| row.values).collect())
 }
 
 fn build<'a>(
@@ -704,9 +755,7 @@ fn build<'a>(
             input: Box::new(build(input, pool, catalog, vis)?),
             keys: keys.clone(),
             cap: None,
-            rows: Vec::new(),
-            pos: 0,
-            loaded: false,
+            rows: None,
         },
         Node::Limit {
             input,
@@ -716,10 +765,8 @@ fn build<'a>(
             // `ORDER BY ... LIMIT n`：把「只要前 n 行」下推给 Sort，省掉全量物化
             // （M8）。注意必须留 `offset + n` 行——前 offset 行会被上面的
             // Limit 丢掉，只留 n 行就不够了。
-            if let Some(n) = limit {
-                if let Some(exec) =
-                    build_limited(input, *offset as usize + *n as usize, pool, catalog, vis)?
-                {
+            if let Some(keep) = limit.and_then(|n| usize::try_from(offset.saturating_add(n)).ok()) {
+                if let Some(exec) = build_limited(input, keep, pool, catalog, vis)? {
                     return Ok(Exec::Limit {
                         input: Box::new(exec),
                         limit: *limit,
@@ -786,9 +833,7 @@ fn build_limited<'a>(
             input: Box::new(build(input, pool, catalog, vis)?),
             keys: keys.clone(),
             cap: Some(keep),
-            rows: Vec::new(),
-            pos: 0,
-            loaded: false,
+            rows: None,
         }))
     };
 
@@ -1159,11 +1204,46 @@ fn check_unique(
     vis: &Snapshot<'_>,
 ) -> Result<()> {
     let tree = BTree::open(pool, idx.index_id, idx.anchor_page)?;
-    let key = index_key(idx, values, "")?;
     let Some(heap) = catalog.heap(idx.table_id) else {
         return Ok(());
     };
-    for rid in tree.get(pool, &key)? {
+    check_unique_entries(pool, heap, &tree, schema, idx, values, skip, vis)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_unique_entries(
+    pool: &BufferPool,
+    heap: &TableHeap,
+    tree: &BTree,
+    schema: &Schema,
+    idx: &IndexMeta,
+    values: &[Value],
+    skip: Option<Rid>,
+    vis: &Snapshot<'_>,
+) -> Result<()> {
+    let key = index_key(idx, values, "")?;
+    let has_signed_zero = idx
+        .columns
+        .iter()
+        .any(|&c| matches!(values[c], Value::Real(0.0)));
+    let candidates = if has_signed_zero {
+        let key_values: Vec<_> = idx.columns.iter().map(|&c| values[c].clone()).collect();
+        let bounds = bounds_of(&key_values, None, None);
+        let mut candidates = Vec::new();
+        tree.scan_half_open(
+            pool,
+            bounds.lower.as_deref(),
+            bounds.upper.as_deref(),
+            |_, rid| {
+                candidates.push(rid);
+                Ok(())
+            },
+        )?;
+        candidates
+    } else {
+        tree.get(pool, &key)?
+    };
+    for rid in candidates {
         if Some(rid) == skip {
             continue; // `UPDATE t SET a = a` 不能自撞
         }
@@ -1174,7 +1254,12 @@ fn check_unique(
             continue;
         }
         let row = Tuple::decode(schema, &bytes)?;
-        if index_key(idx, &row.values, "")? != key {
+        let same_key = if has_signed_zero {
+            idx.columns.iter().all(|&c| row.values[c] == values[c])
+        } else {
+            index_key(idx, &row.values, "")? == key
+        };
+        if !same_key {
             continue; // 过期条目：行的键已经不是这个了
         }
         return Err(DbError::AlreadyExists(format!(
@@ -1356,6 +1441,126 @@ mod tests {
         f.run("insert into b values (10),(20)").unwrap();
         assert_eq!(f.rows("select * from a, b").len(), 4);
         assert_eq!(f.rows("select 1 + 2"), vec![vec![Value::Int(3)]]);
+    }
+
+    #[test]
+    fn join_uses_each_tables_filter_and_right_index() {
+        let mut f = Fixture::new("join_filter");
+        f.run("create table a (id int, note text)").unwrap();
+        f.run("create table b (id int primary key, label text)")
+            .unwrap();
+        f.run("create table c (id int, keep bool)").unwrap();
+        f.run("insert into a values (1,'no'),(2,'yes');").unwrap();
+        f.run("insert into b values (1,'no'),(2,'yes')").unwrap();
+        f.run("insert into c values (2,false),(2,true)").unwrap();
+
+        let query = "select a.id, b.label from a join b on a.id = b.id join c on b.id = c.id \
+                     where a.id >= 1 and b.id = 2 and c.keep";
+        assert_eq!(
+            f.rows(query),
+            vec![vec![Value::Int(2), Value::Text("yes".into())]]
+        );
+        let plan = f.rows(&format!("explain {query}"));
+        assert!(plan[0][0].to_string().contains("IndexScan pk_b"));
+        assert!(matches!(
+            f.run("select a.id from a join b on c.id = a.id join c on b.id = c.id"),
+            Err(DbError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn null_tests_and_not_combine_with_other_predicates() {
+        let mut f = Fixture::new("logic");
+        assert_eq!(
+            f.rows("select 1 = 1 and null is null, not 1 = 2, not null is null, -null"),
+            vec![vec![
+                Value::Bool(true),
+                Value::Bool(true),
+                Value::Bool(false),
+                Value::Null
+            ]]
+        );
+        assert_eq!(
+            f.rows("select null is not null or true, null is null and false"),
+            vec![vec![Value::Bool(true), Value::Bool(false)]]
+        );
+    }
+
+    #[test]
+    fn count_requires_one_argument_and_accepts_order_by_alias() {
+        let mut f = Fixture::new("count_args");
+        seed(&mut f);
+        assert_eq!(
+            f.rows("select count(id) as n from t order by n desc"),
+            vec![vec![Value::Int(3)]]
+        );
+        assert_eq!(
+            f.rows("select count(*) from t order by count(*)"),
+            vec![vec![Value::Int(3)]]
+        );
+        assert!(f.run("select count() from t").is_err());
+        assert!(f.run("select count(id, name) from t").is_err());
+    }
+
+    #[test]
+    fn top_n_matches_full_sort_with_ties_and_expression_aliases() {
+        let mut f = Fixture::new("stable_sort");
+        f.run("create table scores (id int, rank int, score real)")
+            .unwrap();
+        f.run("insert into scores values (2,1,-0.0),(3,1,0.0),(0,null,1.0),(1,2,2.0),(4,1,0.0)")
+            .unwrap();
+        let query = "select id, -rank as rank from scores order by rank desc, score asc";
+        let full = f.rows(query);
+        let ids: Vec<&Value> = full.iter().map(|row| &row[0]).collect();
+        assert_eq!(
+            ids,
+            vec![
+                &Value::Int(2),
+                &Value::Int(3),
+                &Value::Int(4),
+                &Value::Int(1),
+                &Value::Int(0)
+            ]
+        );
+        assert_eq!(f.rows(&format!("{query} limit 2 offset 1")), full[1..3]);
+        assert!(f.rows("select 1 / 0 limit 0 offset 1").is_empty());
+        assert!(matches!(
+            f.run("select id from scores order by 1 / 0 limit 1"),
+            Err(DbError::Eval(_))
+        ));
+        assert!(matches!(
+            f.run("select 1 order by 1 / 0"),
+            Err(DbError::Eval(_))
+        ));
+    }
+
+    #[test]
+    fn numeric_index_matches_sql_order_at_signed_zero_and_large_integers() {
+        let mut f = Fixture::new("index_numeric");
+        f.run("create table t (id int, value real)").unwrap();
+        f.run("create index by_value on t (value, id)").unwrap();
+        f.run("insert into t values (1,-0.0),(2,0.0),(3,-1.0),(4,1.0),(5,9007199254740992.0)")
+            .unwrap();
+        for (condition, expected) in [
+            ("value = 0 and id >= 2", vec![2]),
+            ("value = 0", vec![1, 2]),
+            ("value >= 0.0", vec![1, 2, 4, 5]),
+            ("value <= -0.0", vec![1, 2, 3]),
+            ("value > -0.0", vec![4, 5]),
+            ("value < 0.0", vec![3]),
+            ("value < 9007199254740993", vec![1, 2, 3, 4, 5]),
+            ("value = 9007199254740993", vec![]),
+        ] {
+            let expected: Vec<_> = expected
+                .into_iter()
+                .map(|id| vec![Value::Int(id)])
+                .collect();
+            assert_eq!(
+                f.rows(&format!("select id from t where {condition} order by id")),
+                expected,
+                "{condition}"
+            );
+        }
     }
 
     #[test]

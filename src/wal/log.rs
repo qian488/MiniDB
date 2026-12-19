@@ -16,7 +16,7 @@
 //!   日志只增不减，恢复时间随历史线性增长，上限 4GB。
 
 use std::fs::{File, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use crate::common::error::{DbError, Result};
@@ -36,6 +36,34 @@ pub const WAL_MAGIC: [u8; 4] = *b"MDW1";
 /// 后可以把日志前半段整个丢掉（换一个新文件、base 前移），而 lsn 仍然单调递增。
 /// 这是「WAL 只增不减、上限 4GB」这个限制的解法，也是 `page_lsn` 闸门继续成立的前提。
 pub const WAL_HEADER_SIZE: u32 = 12;
+
+pub(crate) fn read_header(file: &mut impl Read) -> Result<u32> {
+    let mut head = [0u8; WAL_HEADER_SIZE as usize];
+    file.read_exact(&mut head)?;
+    if head[..4] != WAL_MAGIC {
+        return Err(DbError::Corruption {
+            page_id: u32::MAX,
+            reason: "WAL 文件头不匹配（不是 MiniDB 的日志文件）",
+        });
+    }
+    if head[8..] != [0; 4] {
+        return Err(DbError::Corruption {
+            page_id: u32::MAX,
+            reason: "WAL 文件头的保留字段非零（版本不匹配？）",
+        });
+    }
+    Ok(u32::from_le_bytes([head[4], head[5], head[6], head[7]]))
+}
+
+pub(crate) fn end_lsn(base: u32, len: u64) -> Result<u32> {
+    u32::try_from(len)
+        .ok()
+        .and_then(|len| base.checked_add(len))
+        .ok_or(DbError::Corruption {
+            page_id: u32::MAX,
+            reason: "WAL 的逻辑长度超出 LSN 范围",
+        })
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WalStats {
@@ -63,8 +91,7 @@ pub struct Wal {
     buf: Vec<u8>,
     /// 下一条记录的 lsn（= 当前文件逻辑长度）。
     next_lsn: u32,
-    /// 已 fsync 覆盖到的字节数（文件长度水位）。用「字节」而不是「lsn」是因为
-    /// lsn 0 本身是合法的第一条记录偏移，用「0 = 无」会与它冲突。
+    /// 已 fsync 的逻辑末尾，严格大于最后一条持久记录的起始 LSN。
     durable_end: u32,
     /// 最后一条已追加记录的 lsn。
     last_lsn: u32,
@@ -108,44 +135,29 @@ impl Wal {
             file.write_all(&0u32.to_le_bytes())?;
             file.write_all(&0u32.to_le_bytes())?;
             file.sync_data()?;
+            #[cfg(unix)]
+            sync_parent_dir(&path)?;
             base = 0;
             len = WAL_HEADER_SIZE as u64;
         } else {
-            let mut head = [0u8; WAL_HEADER_SIZE as usize];
-            file.seek(SeekFrom::Start(0))?;
-            std::io::Read::read_exact(&mut file, &mut head)?;
-            if head[0..4] != WAL_MAGIC {
-                return Err(DbError::Corruption {
-                    page_id: u32::MAX,
-                    reason: "WAL 文件头不匹配（不是 MiniDB 的日志文件）",
-                });
-            }
-            let b = u32::from_le_bytes([head[4], head[5], head[6], head[7]]);
-            let reserved = u32::from_le_bytes([head[8], head[9], head[10], head[11]]);
-            if reserved != 0 {
-                return Err(DbError::Corruption {
-                    page_id: u32::MAX,
-                    reason: "WAL 文件头的保留字段非零（版本不匹配？）",
-                });
-            }
-            if b.checked_add(len as u32) != Some(start_lsn) {
+            base = read_header(&mut file)?;
+            if end_lsn(base, len)? != start_lsn {
                 // 调用方与磁盘不一致：说明恢复阶段没有正确截断，或 base 读错了
                 return Err(DbError::Corruption {
                     page_id: u32::MAX,
                     reason: "WAL 长度与恢复阶段报告的下一条 lsn 不一致",
                 });
             }
-            base = b;
         }
         // 文件里已有的字节都是上一次运行 fsync 过的（恢复阶段刚截断到记录边界）
-        let durable_end = base + len as u32;
+        let durable_end = end_lsn(base, len)?;
         file.seek(SeekFrom::End(0))?;
         Ok(Wal {
             file,
             path,
             base,
             buf: Vec::new(),
-            next_lsn: base + len as u32,
+            next_lsn: durable_end,
             durable_end,
             last_lsn: 0,
             txn: None,
@@ -208,22 +220,35 @@ impl Wal {
     /// 不走缓冲区：调用方必须先 `flush_all`，此时链上的记录都已经落盘。
     /// 自己开 `File` 而不是复用句柄，是为了不和写句柄的 seek 位置互相干扰。
     pub fn read_record_at(path: &Path, base: u32, lsn: u32) -> Result<Record> {
-        use std::io::Read;
+        Self::read_record_from(&mut File::open(path)?, base, lsn, &mut Vec::new())
+    }
+
+    pub(crate) fn read_record_from(
+        file: &mut File,
+        base: u32,
+        lsn: u32,
+        buf: &mut Vec<u8>,
+    ) -> Result<Record> {
         let off = lsn.checked_sub(base).ok_or(DbError::Internal(
             "记录 lsn 早于 WAL 基准（日志已被 checkpoint 截断？）",
         ))?;
-        let mut f = File::open(path)?;
-        f.seek(SeekFrom::Start(off as u64))?;
+        if off < WAL_HEADER_SIZE {
+            return Err(DbError::Corruption {
+                page_id: u32::MAX,
+                reason: "事务日志链指向 WAL 文件头",
+            });
+        }
+        file.seek(SeekFrom::Start(off as u64))?;
         let mut header = [0u8; crate::wal::record::RECORD_HEADER_SIZE];
-        f.read_exact(&mut header)?;
+        file.read_exact(&mut header)?;
         let payload_len = u16::from_le_bytes([header[14], header[15]]) as usize;
         let total = crate::wal::record::RECORD_HEADER_SIZE
             + payload_len
             + crate::wal::record::RECORD_TRAILER_SIZE;
-        let mut buf = vec![0u8; total];
+        buf.resize(total, 0);
         buf[..header.len()].copy_from_slice(&header);
-        f.read_exact(&mut buf[header.len()..])?;
-        let (rec, _used) = Record::decode(&buf, lsn)?;
+        file.read_exact(&mut buf[header.len()..])?;
+        let (rec, _used) = Record::decode(buf, lsn)?;
         Ok(rec)
     }
 
@@ -264,20 +289,17 @@ impl Wal {
     // ---------- 事务 ----------
 
     pub fn begin(&mut self) -> Result<u32> {
-        if let Some(txn) = &self.txn {
-            return Err(DbError::Internal("已有活动事务（单写者模型不支持嵌套）")).inspect_err(
-                |_e| {
-                    // 保留 txn id 便于定位，但错误类型保持 Internal
-                    let _ = txn.id;
-                },
-            );
+        if self.txn.is_some() {
+            return Err(DbError::Internal("已有活动事务（单写者模型不支持嵌套）"));
         }
         let id = self.next_txn_id;
-        self.next_txn_id = self.next_txn_id.checked_add(1).ok_or(DbError::Internal(
-            "txn_id 耗尽（需要 checkpoint 后重置，当前版本不支持）",
-        ))?;
+        let next_id = id.checked_add(1).ok_or(DbError::TransactionIdExhausted)?;
         self.txn = Some(ActiveTxn { id, last_lsn: 0 });
-        self.append_inner(RecordType::Begin, Payload::Empty)?;
+        if let Err(err) = self.append_inner(RecordType::Begin, Payload::Empty) {
+            self.txn = None;
+            return Err(err);
+        }
+        self.next_txn_id = next_id;
         self.stats.begins += 1;
         Ok(id)
     }
@@ -335,11 +357,7 @@ impl Wal {
     }
 
     fn append_inner(&mut self, kind: RecordType, payload: Payload) -> Result<u32> {
-        if self.poisoned {
-            return Err(DbError::Internal(
-                "WAL 写盘失败后已进入错误态，必须重开数据库",
-            ));
-        }
+        self.require_healthy()?;
         let lsn = self.next_lsn;
         let (txn_id, prev_lsn) = match &self.txn {
             Some(t) => (t.id, t.last_lsn),
@@ -359,9 +377,9 @@ impl Wal {
         let record = Record::with_kind(lsn, txn_id, prev_lsn, kind, payload);
         let bytes = record.encode()?;
         let len = bytes.len() as u32;
-        self.next_lsn = lsn.checked_add(len).ok_or(DbError::Unsupported(
-            "WAL 超过 4GB，需要 checkpoint 与日志回收".into(),
-        ))?;
+        self.next_lsn = lsn
+            .checked_add(len)
+            .ok_or_else(|| DbError::Unsupported("WAL 的 32 位 LSN 已耗尽".into()))?;
 
         self.buf.extend_from_slice(&bytes);
         self.last_lsn = lsn;
@@ -384,15 +402,15 @@ impl Wal {
         if self.durable_end > lsn {
             return Ok(());
         }
+        if lsn >= self.next_lsn {
+            return Err(DbError::Internal("页的 LSN 未对应已追加的 WAL 记录"));
+        }
         self.flush_all()
     }
 
     /// 把缓冲区写入文件并 fsync（group commit 的唯一实现点）。
     pub fn flush_all(&mut self) -> Result<()> {
-        if let Err(err) = self.write_buffer() {
-            self.poisoned = true;
-            return Err(err);
-        }
+        self.write_buffer()?;
         if self.durable_end < self.next_lsn {
             if let Err(err) = self.file.sync_data() {
                 self.poisoned = true;
@@ -406,21 +424,24 @@ impl Wal {
 
     /// 只把缓冲区写进文件（不 fsync）。
     fn write_buffer(&mut self) -> Result<()> {
+        self.require_healthy()?;
         if !self.buf.is_empty() {
-            let buf_start = self.next_lsn - self.buf.len() as u32;
             if let Err(err) = self.file.write_all(&self.buf) {
-                // 部分写入（磁盘满、配额超限）：write_all 不告诉我们写了多少，
-                // 但文件实际长度会告诉我们。按它裁剪缓冲区，下次从断点续写。
-                // 如果不这么做，重试会把整块缓冲区再追加一次，lsn 与偏移从此错位，
-                // 日志永久损坏——这比一次 IO 错误严重得多。
-                let actual = self.file.metadata().map(|m| m.len()).unwrap_or(0) as u32;
-                let written = actual.saturating_sub(buf_start) as usize;
-                let written = written.min(self.buf.len());
-                self.buf.drain(..written);
+                // 短写后由恢复截断；继续写无法确认之前的 COMMIT 是否已经生效。
+                self.poisoned = true;
                 return Err(DbError::Io(err));
             }
             self.stats.bytes_written += self.buf.len() as u64;
             self.buf.clear();
+        }
+        Ok(())
+    }
+
+    fn require_healthy(&self) -> Result<()> {
+        if self.poisoned {
+            return Err(DbError::Internal(
+                "WAL 写盘失败后已进入错误态，必须重开数据库",
+            ));
         }
         Ok(())
     }
@@ -443,26 +464,36 @@ impl Wal {
         if base == self.base + WAL_HEADER_SIZE {
             return Ok(()); // 已经是空日志，不必再换一次文件
         }
+        let next_lsn = base
+            .checked_add(WAL_HEADER_SIZE)
+            .ok_or_else(|| DbError::Unsupported("WAL 的 32 位 LSN 已耗尽".into()))?;
 
         let tmp = self.path.with_extension("wal.new");
-        {
-            let mut f = File::create(&tmp)?;
-            f.write_all(&WAL_MAGIC)?;
-            f.write_all(&base.to_le_bytes())?;
-            f.write_all(&0u32.to_le_bytes())?;
-            f.sync_data()?;
-        }
+        let mut replacement = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp)?;
+        replacement.write_all(&WAL_MAGIC)?;
+        replacement.write_all(&base.to_le_bytes())?;
+        replacement.write_all(&0u32.to_le_bytes())?;
+        replacement.sync_data()?;
         std::fs::rename(&tmp, &self.path)?;
 
-        self.file = OpenOptions::new().read(true).write(true).open(&self.path)?;
-        // 新句柄的文件位置是 0；不 seek 到末尾，下一次 append 会把文件头覆盖掉。
-        self.file.seek(SeekFrom::End(0))?;
+        // 保留位置已在文件末尾的句柄。rename 成功后无需再次打开文件。
+        self.file = replacement;
         self.base = base;
-        self.next_lsn = base + WAL_HEADER_SIZE;
+        self.next_lsn = next_lsn;
         self.durable_end = self.next_lsn;
         self.last_lsn = 0;
         self.buf.clear();
         self.stats.truncations += 1;
+        #[cfg(unix)]
+        if let Err(err) = sync_parent_dir(&self.path) {
+            self.poisoned = true;
+            return Err(DbError::Io(err));
+        }
         Ok(())
     }
 
@@ -481,6 +512,15 @@ impl Wal {
     pub fn is_poisoned(&self) -> bool {
         self.poisoned
     }
+}
+
+#[cfg(unix)]
+fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    File::open(parent)?.sync_all()
 }
 
 impl Drop for Wal {
@@ -535,6 +575,20 @@ mod tests {
             "lsn 必须是字节偏移"
         );
         assert_eq!(wal.next_lsn(), l2 + 16 + 4 + 2 + 4 + 4);
+        drop(wal);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn transaction_id_exhaustion_is_explicit() {
+        let path = temp_path("txn_exhaustion");
+        let mut wal = Wal::open(&path, 0).unwrap();
+        wal.seed_txn_id(u32::MAX - 1);
+        let id = wal.begin().unwrap();
+        assert_eq!(id, u32::MAX - 1);
+        wal.commit(id).unwrap();
+        assert!(matches!(wal.begin(), Err(DbError::TransactionIdExhausted)));
+        assert_eq!(wal.current_txn(), None);
         drop(wal);
         cleanup(&path);
     }

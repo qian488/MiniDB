@@ -10,36 +10,21 @@
 //! 装不下就先分裂它、把分隔键插回当前节点，再决定往哪边走。这样「把分隔键插回父节点」
 //! 永远不会失败，不需要「临时超页再补救」的分支，也就不存在那一刻的页内布局不合法。
 //!
-//! # 分裂的写顺序（崩溃安全的关键）
-//!
-//! 一次分裂跨两个页，本身不可能原子。选顺序的目标是：**任何中间状态都不能丢条目**。
-//!
-//! ```text
-//! 1. 分配右页，把右半条目「复制」过去（左页原样保留）
-//! 2. 叶子：右页 next = 左页 next；左页 next = 右页
-//! 3. 把分隔键 + 右页页号插入父节点        ← 此刻右页才真正可达
-//! 4. 把左页被复制走的那部分删掉
-//! ```
-//!
-//! 于是任意时刻中断，条目最多「重复」，绝不会「丢失」：
-//!
-//! - 1~2 之间中断：右页是孤儿（泄漏几页空间），左页完整。
-//! - 3 之后、4 之前中断：父节点已把 `>= 分隔键` 的路由指向右页，右页内容齐全；
-//!   左页残留的副本只会在**叶子链顺序扫描**里被多看到一次，点查不受影响。
-//!
-//! 这里假设的是「页级操作随时可能中断」，而不是「语句会被整体撤销」——M6 的 undo
-//! 通过重放 `BtreeInsert/BtreeDelete` 的**逆操作**把逻辑状态改回去（§7.4），
-//! 所以撤销索引插入时是「按 (key,RID) 循环删干净」，而不是按位置删一格：
-//! 位置在 undo 时早已失效，副本数量也可能因为分裂中途崩溃而多于一份。
-//! 交换步骤顺序（先删左页再插父节点）会造成「条目丢失」，是绝对不能做的方向。
+//! # 分裂与崩溃恢复
+//! 分裂先分配新页，再准备左页、右页、父节点（根分裂还包含锚点页）的完整镜像，
+//! 用一条 WAL 记录提交结构变化。这样恢复时不会出现部分分裂，事务 undo 也只撤销
+//! 逻辑插入/删除，避免把拆分时搬运的已提交条目误认为新插入。
 
 use std::cmp::Ordering;
+use std::collections::HashSet;
 
 use crate::btree::node;
+use crate::common::consts::SLOT_SIZE;
 use crate::common::error::{DbError, Result};
 use crate::common::rid::Rid;
 use crate::storage::buffer_pool::BufferPool;
-use crate::storage::page::PageType;
+use crate::storage::page::{Page, PageType};
+use crate::wal::record::Payload;
 
 /// 树高上限。超过它只可能是页链成环或分隔键写坏，直接报错比死循环好。
 pub const MAX_HEIGHT: u16 = 16;
@@ -55,15 +40,12 @@ pub struct BTree {
     index_id: i64,
 }
 
-/// 一次分裂的结果。`right` 与 `sep` 交给父节点，`keep` 用于随后裁剪左页。
+/// 尚未写回的分裂结果。
 struct Split {
-    /// 分隔条目的原始字节（可能是叶子条目，也可能是内部条目）。
-    /// 只用于和待插条目做前缀比较，不要拿 `decode_entry` 去解它。
-    sep: Vec<u8>,
-    sep_key: Vec<u8>,
-    sep_rid: Rid,
+    separator: Vec<u8>,
     right: u32,
-    keep: u16,
+    left_page: Page,
+    right_page: Page,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -122,10 +104,14 @@ impl BTree {
     }
 
     fn write_anchor(&self, pool: &BufferPool, root: u32, height: u16) -> Result<()> {
-        let mut bytes = Vec::with_capacity(ANCHOR_RECORD_LEN);
-        bytes.extend_from_slice(&root.to_le_bytes());
-        bytes.extend_from_slice(&height.to_le_bytes());
-        node::replace_entry(pool, self.anchor, 0, &bytes)
+        node::replace_entry(pool, self.anchor, 0, &Self::anchor_bytes(root, height))
+    }
+
+    fn anchor_bytes(root: u32, height: u16) -> [u8; ANCHOR_RECORD_LEN] {
+        let mut bytes = [0; ANCHOR_RECORD_LEN];
+        bytes[..4].copy_from_slice(&root.to_le_bytes());
+        bytes[4..].copy_from_slice(&height.to_le_bytes());
+        bytes
     }
 
     pub fn height(&self, pool: &BufferPool) -> Result<u16> {
@@ -148,17 +134,27 @@ impl BTree {
             }
         };
         if root_needs_split {
-            let split = self.split_copy(pool, root)?;
+            if height == MAX_HEIGHT {
+                return Err(DbError::Unsupported("B+Tree 达到树高上限".into()));
+            }
+            let split = self.split_node(pool, root)?;
             let (new_root, guard) = pool.new_page(PageType::BtreeInternal)?;
             drop(guard);
             let leftmost = node::encode_internal(b"", node::MIN_RID, root)?;
-            node::insert_entry_at(pool, self.index_id, new_root, 0, &leftmost)?;
-            let sep_entry = node::encode_internal(&split.sep_key, split.sep_rid, split.right)?;
-            node::insert_entry_at(pool, self.index_id, new_root, 1, &sep_entry)?;
-            // 锚点必须在新根**两个子节点都就位之后**才改：在此之前新根不可达，
-            // 崩溃只会留下一个孤儿页；反过来则会让树暂时少一半条目。
-            self.write_anchor(pool, new_root, height + 1)?;
-            self.trim(pool, root, split.keep)?;
+            let mut root_page = Page::new(PageType::BtreeInternal);
+            root_page.insert_record(&leftmost)?;
+            root_page.insert_record(&split.separator)?;
+            let mut anchor_page = self.copy_page(pool, self.anchor)?;
+            anchor_page.put_record_at(0, &Self::anchor_bytes(new_root, height + 1))?;
+            self.apply_structure(
+                pool,
+                vec![
+                    (root, split.left_page),
+                    (split.right, split.right_page),
+                    (new_root, root_page),
+                    (self.anchor, anchor_page),
+                ],
+            )?;
             root = new_root;
             height += 1;
         }
@@ -202,17 +198,25 @@ impl BTree {
                 continue;
             }
 
-            let split = self.split_copy(pool, child)?;
-            let sep_entry = node::encode_internal(&split.sep_key, split.sep_rid, split.right)?;
+            let split = self.split_node(pool, child)?;
             // 当前节点的空间由「下降前的那次判断」保证：它要么是刚分裂过的根，
             // 要么进入它时 free_bytes >= NODE_RESERVE。
-            node::insert_entry_at(pool, self.index_id, page_id, idx + 1, &sep_entry)?;
-            self.trim(pool, child, split.keep)?;
-            page_id = if node::cmp_entry(&entry, &split.sep) == Ordering::Less {
+            let mut parent_page = self.copy_page(pool, page_id)?;
+            parent_page.insert_record_at(idx + 1, &split.separator)?;
+            let next = if node::cmp_entry(&entry, &split.separator) == Ordering::Less {
                 child
             } else {
                 split.right
             };
+            self.apply_structure(
+                pool,
+                vec![
+                    (child, split.left_page),
+                    (split.right, split.right_page),
+                    (page_id, parent_page),
+                ],
+            )?;
+            page_id = next;
         }
 
         // 叶子里必然放得下：下降时已经把装不下的叶子都拆了
@@ -232,105 +236,114 @@ impl BTree {
     /// 删除一条精确匹配的 `(key, rid)`。不存在时返回 `false`。
     pub fn delete(&self, pool: &BufferPool, key: &[u8], rid: Rid) -> Result<bool> {
         let entry = node::encode_entry(key, rid)?;
-        let (root, mut height) = self.read_anchor(pool)?;
-        let (found, _) = self.delete_rec(pool, root, &entry)?;
-        if !found {
+        let (root, height) = self.read_anchor(pool)?;
+        let mut leaf = root;
+        let mut path = Vec::with_capacity(height.saturating_sub(1) as usize);
+        for _ in 1..height {
+            let guard = pool.fetch(leaf)?;
+            let page = guard.page();
+            node::expect_type(&page, PageType::BtreeInternal, leaf)?;
+            let idx = node::find_child(&page, &entry)?;
+            path.push((leaf, idx, page.slot_count()));
+            leaf = node::child_at(&page, idx)?;
+        }
+        let (pos, exact, count, next) = {
+            let guard = pool.fetch(leaf)?;
+            let page = guard.page();
+            node::expect_type(&page, PageType::BtreeLeaf, leaf)?;
+            let (pos, exact) = node::leaf_lower_bound(&page, &entry)?;
+            (pos, exact, page.slot_count(), page.next_page())
+        };
+        if !exact {
             return Ok(false);
         }
-
-        // 根塌缩：根只剩一个孩子时降高，根空了就换回空叶子。
-        // 不做这一步的话，反复插入/删除会让树高只增不减。
-        loop {
-            let (ty, count, child0) = {
-                let guard = pool.fetch(root)?;
-                let page = guard.page();
-                let ty = page.page_type()?;
-                let count = page.slot_count();
-                let child0 = if ty == PageType::BtreeInternal && count > 0 {
-                    node::child_at(&page, 0)?
-                } else {
-                    0
-                };
-                (ty, count, child0)
-            };
-            match ty {
-                PageType::BtreeInternal if count == 0 => {
-                    let (leaf, guard) = pool.new_page(PageType::BtreeLeaf)?;
-                    drop(guard);
-                    self.write_anchor(pool, leaf, 1)?;
-                    pool.free_page(root)?;
-                    break;
-                }
-                PageType::BtreeInternal if count == 1 => {
-                    if height <= 1 {
-                        return Err(DbError::Corruption {
-                            page_id: root,
-                            reason: "树高与节点类型不一致",
-                        });
-                    }
-                    self.write_anchor(pool, child0, height - 1)?;
-                    pool.free_page(root)?;
-                    height -= 1;
-                    if height == 1 {
-                        break;
-                    }
-                }
-                _ => break,
-            }
+        node::remove_entry_at(pool, self.index_id, leaf, pos)?;
+        if count == 1 && !path.is_empty() {
+            self.prune_empty_leaf(pool, leaf, next, &path)?;
         }
         Ok(true)
     }
 
-    fn delete_rec(&self, pool: &BufferPool, page_id: u32, entry: &[u8]) -> Result<(bool, bool)> {
-        let ty = {
-            let guard = pool.fetch(page_id)?;
-            let page = guard.page();
-            page.page_type()?
-        };
-        if ty == PageType::BtreeLeaf {
-            let (pos, exact) = {
-                let guard = pool.fetch(page_id)?;
-                let page = guard.page();
-                node::leaf_lower_bound(&page, entry)?
-            };
-            if !exact {
-                return Ok((false, false));
+    /// 摘除空子树时同时更新父节点和叶子前驱链。分裂与摘除的镜像均不参与 undo。
+    /// 先删除逻辑条目，骤停在结构维护之前时，留下的空叶仍可正常查询、插入。
+    fn prune_empty_leaf(
+        &self,
+        pool: &BufferPool,
+        leaf: u32,
+        next: u32,
+        path: &[(u32, u16, u16)],
+    ) -> Result<()> {
+        let mut images = Vec::new();
+        let mut retired = Vec::new();
+        let branch = path.iter().rposition(|(_, _, count)| *count > 1);
+        if let Some(branch) = branch {
+            let (parent, idx, _) = path[branch];
+            let mut page = self.copy_page(pool, parent)?;
+            let removed = node::entry_at(&page, idx)?.to_vec();
+            page.remove_record_at(idx)?;
+            // 最左子节点继承被摘除节点的下界，未来较小的键仍能正确路由。
+            if idx == 0 {
+                let (key, rid) = node::entry_head(&removed)?;
+                let child = node::child_at(&page, 0)?;
+                page.remove_record_at(0)?;
+                page.insert_record_at(0, &node::encode_internal(key, rid, child)?)?;
             }
-            node::remove_entry_at(pool, self.index_id, page_id, pos)?;
-            let count = {
-                let guard = pool.fetch(page_id)?;
-                let page = guard.page();
-                page.slot_count()
-            };
-            return Ok((true, count == 0));
+            if branch == 0 && page.slot_count() == 1 {
+                // 根只剩一个子节点，沿单子节点链继续降高。
+                let mut child = node::child_at(&page, 0)?;
+                let mut height = path.len() as u16;
+                retired.push(parent);
+                while height > 1 {
+                    let page = self.copy_page(pool, child)?;
+                    node::expect_type(&page, PageType::BtreeInternal, child)?;
+                    if page.slot_count() != 1 {
+                        break;
+                    }
+                    retired.push(child);
+                    child = node::child_at(&page, 0)?;
+                    height -= 1;
+                }
+                let mut anchor = self.copy_page(pool, self.anchor)?;
+                anchor.put_record_at(0, &Self::anchor_bytes(child, height))?;
+                images.push((self.anchor, anchor));
+            } else {
+                images.push((parent, page));
+            }
+            // 向上找最近拥有左兄弟的祖先，再向下取该子树的最右叶子。
+            if let Some(at) = path.iter().rposition(|(_, idx, _)| *idx > 0) {
+                let (parent, idx, _) = path[at];
+                let mut prev = node::child_at(&self.copy_page(pool, parent)?, idx - 1)?;
+                for _ in at + 1..path.len() {
+                    let page = self.copy_page(pool, prev)?;
+                    node::expect_type(&page, PageType::BtreeInternal, prev)?;
+                    let last = page
+                        .slot_count()
+                        .checked_sub(1)
+                        .ok_or(DbError::Corruption {
+                            page_id: prev,
+                            reason: "内部节点没有子节点",
+                        })?;
+                    prev = node::child_at(&page, last)?;
+                }
+                let mut predecessor = self.copy_page(pool, prev)?;
+                node::expect_type(&predecessor, PageType::BtreeLeaf, prev)?;
+                predecessor.set_next_page(next);
+                images.push((prev, predecessor));
+            }
+            retired.extend(path[branch + 1..].iter().map(|(id, _, _)| *id));
+            retired.push(leaf);
+        } else {
+            // 整棵树只剩这片空叶，直接将其作为根，回收原内部链路。
+            let mut anchor = self.copy_page(pool, self.anchor)?;
+            anchor.put_record_at(0, &Self::anchor_bytes(leaf, 1))?;
+            images.push((self.anchor, anchor));
+            retired.extend(path.iter().map(|(id, _, _)| *id));
         }
-        if ty != PageType::BtreeInternal {
-            return Err(self.bad_page(page_id));
+        self.apply_structure(pool, images)?;
+        for id in retired {
+            pool.free_page(id)?;
         }
-
-        let (idx, child) = {
-            let guard = pool.fetch(page_id)?;
-            let page = guard.page();
-            let idx = node::find_child(&page, entry)?;
-            (idx, node::child_at(&page, idx)?)
-        };
-        let (found, empty) = self.delete_rec(pool, child, entry)?;
-        if !found {
-            return Ok((false, false));
-        }
-        if !empty {
-            return Ok((true, false));
-        }
-
-        // 子节点空了就摘掉它的指针。**不做借位/合并**：节点占用率下降只是空间浪费，
-        // 而少写一套借位逻辑就少一整类「兄弟指针写错导致整片子树不可达」的 bug。
-        node::remove_entry_at(pool, self.index_id, page_id, idx)?;
-        let count = {
-            let guard = pool.fetch(page_id)?;
-            let page = guard.page();
-            page.slot_count()
-        };
-        Ok((true, count == 0))
+        Ok(())
     }
 
     /// 精确查找某个 key 的全部 RID（按 RID 升序）。
@@ -340,9 +353,16 @@ impl BTree {
         let mut out = Vec::new();
         let mut hops = 0usize;
         loop {
-            let (entries, next) = self.read_leaf(pool, page_id)?;
-            for bytes in &entries {
-                let (k, rid) = node::decode_entry(bytes)?;
+            let guard = pool.fetch(page_id)?;
+            let page = guard.page();
+            node::expect_type(&page, PageType::BtreeLeaf, page_id)?;
+            let start = if hops == 0 {
+                node::leaf_lower_bound(&page, &probe)?.0
+            } else {
+                0
+            };
+            for pos in start..page.slot_count() {
+                let (k, rid) = node::decode_entry(node::entry_at(&page, pos)?)?;
                 match k.cmp(key) {
                     Ordering::Less => continue,
                     Ordering::Equal => out.push(rid),
@@ -351,11 +371,12 @@ impl BTree {
             }
             // 同一 key 的条目可能被分裂切到相邻两个叶子（分隔键带 rid，恰好把一个 key
             // 的条目分到了两侧），所以本页没看到更大的 key 就必须继续沿链找。
+            let next = page.next_page();
             if next == 0 {
                 return Ok(out);
             }
             hops += 1;
-            if hops > MAX_HEIGHT as usize * 4096 {
+            if hops >= pool.page_count() as usize {
                 return Err(DbError::Corruption {
                     page_id,
                     reason: "叶子链成环",
@@ -420,9 +441,15 @@ impl BTree {
         let mut visited = 0usize;
         let mut hops = 0usize;
         'outer: loop {
-            let (entries, next) = self.read_leaf(pool, page_id)?;
-            for bytes in &entries {
-                let (k, rid) = node::decode_entry(bytes)?;
+            // 一次复制 4KB 页，而非为每个索引键分配内存。回调执行时页帧已释放。
+            let page = self.read_leaf(pool, page_id)?;
+            let start = if hops == 0 {
+                node::leaf_lower_bound(&page, &probe)?.0
+            } else {
+                0
+            };
+            for pos in start..page.slot_count() {
+                let (k, rid) = node::decode_entry(node::entry_at(&page, pos)?)?;
                 if let Some(lo) = lower {
                     if k < lo || (!lower_inc && k == lo) {
                         continue;
@@ -436,11 +463,12 @@ impl BTree {
                 f(k, rid)?;
                 visited += 1;
             }
+            let next = page.next_page();
             if next == 0 {
                 break;
             }
             hops += 1;
-            if hops > MAX_HEIGHT as usize * 4096 {
+            if hops >= pool.page_count() as usize {
                 return Err(DbError::Corruption {
                     page_id,
                     reason: "叶子链成环",
@@ -476,22 +504,41 @@ impl BTree {
         })
     }
 
-    fn read_leaf(&self, pool: &BufferPool, page_id: u32) -> Result<(Vec<Vec<u8>>, u32)> {
-        let guard = pool.fetch(page_id)?;
-        let page = guard.page();
+    fn read_leaf(&self, pool: &BufferPool, page_id: u32) -> Result<Page> {
+        let page = self.copy_page(pool, page_id)?;
         node::expect_type(&page, PageType::BtreeLeaf, page_id)?;
-        let mut entries = Vec::with_capacity(page.slot_count() as usize);
-        for i in 0..page.slot_count() {
-            entries.push(node::entry_at(&page, i)?.to_vec());
-        }
-        Ok((entries, page.next_page()))
+        Ok(page)
     }
 
-    /// 把 `page_id` 的右半「复制」到新页并建立叶子链，返回分隔条目。
-    ///
-    /// 注意：调用方必须在把 `right` 挂进父节点之后才调用 `trim`，否则会出现
-    /// 「条目被搬走、父节点还不知道」的丢条目窗口。
-    fn split_copy(&self, pool: &BufferPool, page_id: u32) -> Result<Split> {
+    fn copy_page(&self, pool: &BufferPool, page_id: u32) -> Result<Page> {
+        let guard = pool.fetch(page_id)?;
+        let page = guard.page().clone();
+        Ok(page)
+    }
+
+    /// 在所有目标页准备完成且 pin 住之后追加结构日志，再一次性更新内存页。
+    fn apply_structure(&self, pool: &BufferPool, images: Vec<(u32, Page)>) -> Result<()> {
+        let guards = images
+            .iter()
+            .map(|(id, _)| pool.fetch(*id))
+            .collect::<Result<Vec<_>>>()?;
+        let lsn = pool.log(Payload::BtreeStructure {
+            pages: images
+                .iter()
+                .map(|(id, page)| (*id, page.as_bytes().to_vec()))
+                .collect(),
+        })?;
+        for (guard, (_, mut image)) in guards.iter().zip(images) {
+            if let Some(lsn) = lsn {
+                image.set_page_lsn(lsn);
+            }
+            *guard.page_mut() = image;
+        }
+        Ok(())
+    }
+
+    /// 按字节数分裂，避免长短不等的键让一个分裂结果仍放不下新条目。
+    fn split_node(&self, pool: &BufferPool, page_id: u32) -> Result<Split> {
         let (ty, entries, next) = {
             let guard = pool.fetch(page_id)?;
             let page = guard.page();
@@ -505,43 +552,39 @@ impl BTree {
         if entries.len() < 2 {
             return Err(DbError::Internal("节点条目太少，无法分裂"));
         }
-        let keep = entries.len() / 2;
+        let total: usize = entries.iter().map(|entry| entry.len() + SLOT_SIZE).sum();
+        let mut used = 0;
+        let mut keep = 0;
+        while used < total / 2 && keep < entries.len() - 1 {
+            used += entries[keep].len() + SLOT_SIZE;
+            keep += 1;
+        }
         let new_ty = match ty {
             PageType::BtreeLeaf => PageType::BtreeLeaf,
             PageType::BtreeInternal => PageType::BtreeInternal,
             _ => return Err(self.bad_page(page_id)),
         };
+        let mut left_page = Page::new(new_ty);
+        let mut right_page = Page::new(new_ty);
+        for bytes in &entries[..keep] {
+            left_page.insert_record(bytes)?;
+        }
+        for bytes in &entries[keep..] {
+            right_page.insert_record(bytes)?;
+        }
         let (right, guard) = pool.new_page(new_ty)?;
         drop(guard);
-        for bytes in &entries[keep..] {
-            node::append_entry(pool, self.index_id, right, bytes)?;
-        }
         if new_ty == PageType::BtreeLeaf {
-            node::set_next_page(pool, right, next)?;
-            node::set_next_page(pool, page_id, right)?;
+            right_page.set_next_page(next);
+            left_page.set_next_page(right);
         }
         let (sep_key, sep_rid) = node::entry_head(&entries[keep])?;
         Ok(Split {
-            sep: entries[keep].clone(),
-            sep_key: sep_key.to_vec(),
-            sep_rid,
+            separator: node::encode_internal(sep_key, sep_rid, right)?,
             right,
-            keep: keep as u16,
+            left_page,
+            right_page,
         })
-    }
-
-    fn trim(&self, pool: &BufferPool, page_id: u32, keep: u16) -> Result<()> {
-        loop {
-            let count = {
-                let guard = pool.fetch(page_id)?;
-                let page = guard.page();
-                page.slot_count()
-            };
-            if count <= keep {
-                return Ok(());
-            }
-            node::remove_entry_at(pool, self.index_id, page_id, count - 1)?;
-        }
     }
 
     fn bad_page(&self, page_id: u32) -> DbError {
@@ -558,14 +601,20 @@ impl BTree {
     /// 必须先**收集完再释放**：`free_page` 会把页重写成 FREE 页并挂进空闲链表，
     /// 边遍历边释放会让尚未访问的兄弟节点从父页的 child 指针里读到一个空页。
     pub fn free_all_pages(&self, pool: &BufferPool) -> Result<usize> {
-        let (root, height) = self.read_anchor(pool)?;
-        let mut pages = Vec::new();
-        self.collect_pages(pool, root, height, &mut pages)?;
-        pages.push(self.anchor);
+        let pages = self.page_ids(pool)?;
         for page_id in &pages {
             pool.free_page(*page_id)?;
         }
         Ok(pages.len())
+    }
+
+    pub(crate) fn page_ids(&self, pool: &BufferPool) -> Result<Vec<u32>> {
+        let (root, height) = self.read_anchor(pool)?;
+        let mut pages = Vec::new();
+        let mut visited = HashSet::from([self.anchor]);
+        self.collect_pages(pool, root, height, &mut pages, &mut visited)?;
+        pages.push(self.anchor);
+        Ok(pages)
     }
 
     fn collect_pages(
@@ -574,7 +623,14 @@ impl BTree {
         page_id: u32,
         height: u16,
         out: &mut Vec<u32>,
+        visited: &mut HashSet<u32>,
     ) -> Result<()> {
+        if !visited.insert(page_id) {
+            return Err(DbError::Corruption {
+                page_id,
+                reason: "B+Tree 存在重复引用的节点",
+            });
+        }
         out.push(page_id);
         if height > 1 {
             let children: Vec<u32> = {
@@ -589,7 +645,7 @@ impl BTree {
                 v
             };
             for child in children {
-                self.collect_pages(pool, child, height - 1, out)?;
+                self.collect_pages(pool, child, height - 1, out, visited)?;
             }
         } else {
             let guard = pool.fetch(page_id)?;
@@ -608,7 +664,7 @@ impl BTree {
             ..Default::default()
         };
         let mut leaves = Vec::new();
-        self.validate_node(pool, root, height, root, &mut leaves, &mut stats)?;
+        self.validate_node(pool, root, height, &mut leaves, &mut stats)?;
 
         // 叶子链必须与中序遍历顺序一致，否则范围扫描会漏行或乱序
         let mut chain = Vec::new();
@@ -616,8 +672,7 @@ impl BTree {
         let mut hops = 0usize;
         while cursor != 0 {
             chain.push(cursor);
-            let (_, next) = self.read_leaf(pool, cursor)?;
-            cursor = next;
+            cursor = self.read_leaf(pool, cursor)?.next_page();
             hops += 1;
             if hops > leaves.len() + 1 {
                 return Err(DbError::Corruption {
@@ -635,16 +690,15 @@ impl BTree {
         Ok(stats)
     }
 
-    /// 返回本子树的最小条目（供父节点校验分隔键）。
+    /// 返回本子树的最小条目（供父节点校验分隔键）。叶子可能在结构摘除前崩溃而为空。
     fn validate_node(
         &self,
         pool: &BufferPool,
         page_id: u32,
         level: u16,
-        root: u32,
         leaves: &mut Vec<u32>,
         stats: &mut TreeStats,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<Option<Vec<u8>>> {
         stats.pages += 1;
         let guard = pool.fetch(page_id)?;
         let page = guard.page();
@@ -652,6 +706,11 @@ impl BTree {
         let mut prev: Option<Vec<u8>> = None;
         for i in 0..count {
             let cur = node::entry_at(&page, i)?.to_vec();
+            if level == 1 {
+                node::decode_entry(&cur)?;
+            } else {
+                node::decode_internal(&cur)?;
+            }
             if let Some(p) = &prev {
                 if node::cmp_entry(p, &cur) != Ordering::Less {
                     return Err(DbError::Corruption {
@@ -668,17 +727,11 @@ impl BTree {
             stats.leaves += 1;
             stats.entries += count as u64;
             leaves.push(page_id);
-            if count == 0 {
-                // 只有「整棵树空了」的根叶子允许为空；其它空叶子说明摘除链路漏了
-                if page_id == root {
-                    return Ok(Vec::new());
-                }
-                return Err(DbError::Corruption {
-                    page_id,
-                    reason: "叶子为空（删除时应已摘除）",
-                });
-            }
-            return Ok(node::entry_at(&page, 0)?.to_vec());
+            return if count == 0 {
+                Ok(None)
+            } else {
+                Ok(Some(node::entry_at(&page, 0)?.to_vec()))
+            };
         }
 
         node::expect_type(&page, PageType::BtreeInternal, page_id)?;
@@ -700,7 +753,10 @@ impl BTree {
 
         let mut subtree_min: Option<Vec<u8>> = None;
         for (sep, child) in &children {
-            let child_min = self.validate_node(pool, *child, level - 1, root, leaves, stats)?;
+            let Some(child_min) = self.validate_node(pool, *child, level - 1, leaves, stats)?
+            else {
+                continue;
+            };
             // 分隔键是「松下界」：允许小于子树的真实最小条目，但绝不允许大于它，
             // 否则路由会把本该进这棵子树的条目送到别处 → 点查漏行。
             if node::cmp_entry(sep, &child_min) == Ordering::Greater {
@@ -713,6 +769,6 @@ impl BTree {
                 subtree_min = Some(child_min);
             }
         }
-        Ok(subtree_min.expect("至少一个子节点"))
+        Ok(subtree_min)
     }
 }

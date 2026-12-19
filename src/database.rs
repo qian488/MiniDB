@@ -24,6 +24,7 @@ pub struct Database {
     catalog: Catalog,
     /// 事务状态表。只显式记「中止过的事务」，见 `txn::manager` 的说明。
     txns: TxnManager,
+    failed: bool,
 }
 
 impl Database {
@@ -33,8 +34,6 @@ impl Database {
 
     pub fn open_with(path: impl AsRef<Path>, frames: usize, sync_on_commit: bool) -> Result<Self> {
         let db = Db::open_with_sync(path, frames, sync_on_commit)?;
-        let mut catalog = Catalog::open(db.pool())?;
-
         // 崩溃前没提交的事务：先接回日志链，再走与显式 ROLLBACK 完全相同的撤销路径。
         // 这一步必须在返回前完成，否则调用方看到的第一个查询就会读到「幽灵行」。
         let recovery = db.recovery().clone();
@@ -45,21 +44,23 @@ impl Database {
                 .copied()
                 .chain(recovery.losers.iter().map(|l| l.txn_id)),
         );
+        let mut catalog = None;
         for loser in &recovery.losers {
             db.resume_txn(loser.txn_id, loser.last_lsn)?;
-            let _ = undo::rollback_txn(db.pool(), &mut catalog, &db, loser.txn_id)?;
+            catalog = Some(undo::rollback_recovery(&db, loser.txn_id)?);
             db.abort(loser.txn_id)?;
         }
+        let catalog = match catalog {
+            Some(catalog) => catalog,
+            None => Catalog::open(db.pool())?,
+        };
 
-        // 撤销之后必须**重新加载** catalog：上面那份是在 undo 之前读的，可能已经把
-        // 「崩溃时正在 CREATE TABLE、只写了一半元数据」的表装进了内存。undo 会把
-        // 那些元数据行标成已删除，磁盘上一致了，内存里却还留着一个孤儿表。
-        // 只有在真回滚过 loser 时才重读，正常启动路径不多做一次全表扫描。
-        if !recovery.losers.is_empty() {
-            catalog = Catalog::open(db.pool())?;
-        }
-
-        Ok(Database { db, catalog, txns })
+        Ok(Database {
+            db,
+            catalog,
+            txns,
+            failed: false,
+        })
     }
 
     pub fn txns(&self) -> &TxnManager {
@@ -115,9 +116,10 @@ impl Database {
     }
 
     fn run_stmt(&mut self, stmt: &crate::sql::Stmt) -> Result<ResultSet> {
-        // DDL 的页回收（DROP TABLE 把页丢进空闲链表并重置页类型）是不可逆的，
-        // 所以它不能出现在可回滚的事务里。这条限制写死在会话层，比让用户在
-        // 「CREATE 成功、ROLLBACK 之后表还在但页已经没了」里挣扎要好。
+        if self.failed {
+            return Err(DbError::Internal("事务结束失败，请重新打开数据库以恢复"));
+        }
+        // DDL 维护内存目录，并在单语句事务提交后回收页。显式事务目前只支持 DML。
         if matches!(stmt, crate::sql::Stmt::Vacuum { .. }) && self.db.current_txn().is_some() {
             return Err(DbError::Unsupported(
                 "VACUUM 不能在事务内执行（它只回收已终结的版本，请先 COMMIT 或 ROLLBACK）".into(),
@@ -146,22 +148,47 @@ impl Database {
         match result {
             Ok(rs) => {
                 if let Some(t) = txn {
-                    self.db.commit(t)?;
+                    if let Err(err) = self.db.commit(t) {
+                        self.failed = true;
+                        return Err(err);
+                    }
+                    if stmt.is_ddl() {
+                        // DROP 的页只在目录删除已经提交后才能释放。
+                        if let Err(err) = self.catalog.reclaim_dropped_pages(self.db.pool()) {
+                            self.failed = true;
+                            return Err(err);
+                        }
+                    }
                 }
                 Ok(rs)
             }
             Err(e) => {
+                // 遇到存储损坏或 I/O 故障时让下次打开执行恢复，避免继续修改未知状态的页。
+                if matches!(e, DbError::Corruption { .. } | DbError::Io(_)) {
+                    self.failed = true;
+                    return Err(e);
+                }
                 // 语句失败 = 事务失败（Postgres 语义）：整段撤销再写 ABORT。
                 // 这样「多行 INSERT 插到第 3 行才发现唯一冲突」不会留下前两行。
                 // 显式事务同理——不做语句级 savepoint，代价是用户必须重新 BEGIN。
                 if let Some(t) = self.db.current_txn() {
-                    if !stmt.is_ddl() {
-                        let _ = undo::rollback_txn(self.db.pool(), &mut self.catalog, &self.db, t);
+                    if matches!(stmt, crate::sql::Stmt::Commit | crate::sql::Stmt::Rollback) {
+                        self.failed = true;
+                        return Err(e);
                     }
-                    let _ = self.db.abort(t);
+                    let rolled_back = if stmt.is_ddl() {
+                        undo::rollback_recovery(&self.db, t).map(|catalog| self.catalog = catalog)
+                    } else {
+                        undo::rollback_txn(self.db.pool(), &mut self.catalog, &self.db, t)
+                            .map(|_| ())
+                    }
+                    .and_then(|_| self.db.abort(t));
+                    if let Err(err) = rolled_back {
+                        self.failed = true;
+                        return Err(err);
+                    }
                     self.txns.mark_aborted(t);
                 }
-                let _ = txn;
                 Err(e)
             }
         }
@@ -169,9 +196,9 @@ impl Database {
 
     /// 只执行一条语句（REPL 单行输入）。
     pub fn execute_one(&mut self, sql: &str) -> Result<ResultSet> {
-        let mut v = self.execute(sql)?;
-        match v.len() {
-            1 => Ok(v.remove(0)),
+        let stmts = parse_sql(sql)?;
+        match stmts.len() {
+            1 => self.run_stmt(&stmts[0]),
             0 => Err(DbError::Parse {
                 line: 1,
                 col: 1,
@@ -352,6 +379,114 @@ mod tests {
         assert!(matches!(err, DbError::NotFound(_)));
         let rows = db.execute("select count(*) from t").unwrap();
         assert_eq!(rows[0].rows[0][0], Value::Int(1));
+        db.close().unwrap();
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(crate::db::wal_path_for(&path));
+    }
+
+    #[test]
+    fn execute_one_rejects_multiple_statements_before_writing() {
+        let path = temp_path("one");
+        let mut db = Database::open(&path).unwrap();
+        assert!(db
+            .execute_one("CREATE TABLE t (id INT); INSERT INTO t VALUES (1)")
+            .is_err());
+        assert!(db.catalog().table("t").is_none());
+        db.close().unwrap();
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(crate::db::wal_path_for(&path));
+    }
+
+    #[test]
+    fn failed_unique_index_backfill_leaves_no_catalog_entries() {
+        let path = temp_path("unique_backfill");
+        {
+            let mut db = Database::open_with(&path, 8, true).unwrap();
+            db.execute("CREATE TABLE t (id INT, v INT); INSERT INTO t VALUES (1,7),(2,7)")
+                .unwrap();
+            assert!(db.execute_one("CREATE UNIQUE INDEX u ON t(v)").is_err());
+            assert!(db.catalog().index("u").is_none());
+            assert!(db
+                .execute_one("SELECT * FROM __mini_indexes WHERE name = 'u'")
+                .unwrap()
+                .rows
+                .is_empty());
+            assert_eq!(
+                db.execute_one("SELECT id FROM t WHERE v=7 ORDER BY id")
+                    .unwrap()
+                    .rows,
+                vec![vec![Value::Int(1)], vec![Value::Int(2)]]
+            );
+            db.execute_one("CREATE INDEX u ON t(v)").unwrap();
+            db.db().pool().abandon();
+        }
+        let mut db = Database::open_with(&path, 8, true).unwrap();
+        assert!(!db.catalog().index("u").unwrap().unique);
+        assert_eq!(
+            db.execute_one("SELECT COUNT(*) FROM t WHERE v=7")
+                .unwrap()
+                .rows,
+            vec![vec![Value::Int(2)]]
+        );
+        db.close().unwrap();
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(crate::db::wal_path_for(&path));
+    }
+
+    #[test]
+    fn crash_with_incomplete_table_definition_recovers() {
+        let path = temp_path("partial_ddl");
+        {
+            let mut db = Database::open(&path).unwrap();
+            db.execute_one("CREATE TABLE base (id INT PRIMARY KEY)")
+                .unwrap();
+            db.db.begin().unwrap();
+            let schema =
+                crate::record::schema::Schema::new(vec![crate::record::schema::Column::new(
+                    "x".repeat(2000),
+                    crate::record::schema::DataType::Int,
+                )])
+                .unwrap();
+            assert!(db
+                .catalog
+                .create_table(db.db.pool(), "ghost", schema)
+                .is_err());
+            db.db.pool().abandon();
+        }
+        let mut db = Database::open(&path).unwrap();
+        assert!(db.catalog().table("ghost").is_none());
+        assert!(db
+            .execute_one("SELECT * FROM __mini_tables WHERE name = 'ghost'")
+            .unwrap()
+            .rows
+            .is_empty());
+        db.execute_one("INSERT INTO base VALUES (1)").unwrap();
+        db.close().unwrap();
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(crate::db::wal_path_for(&path));
+    }
+
+    #[test]
+    fn crash_before_drop_commit_preserves_table_and_indexes() {
+        let path = temp_path("drop_ddl");
+        {
+            let mut db = Database::open(&path).unwrap();
+            db.execute("CREATE TABLE t (id INT PRIMARY KEY); INSERT INTO t VALUES (1)")
+                .unwrap();
+            db.db.begin().unwrap();
+            db.catalog.drop_table_deferred(db.db.pool(), "t").unwrap();
+            db.db.pool().abandon();
+        }
+        let mut db = Database::open(&path).unwrap();
+        assert_eq!(
+            db.execute_one("SELECT id FROM t WHERE id = 1")
+                .unwrap()
+                .rows,
+            vec![vec![Value::Int(1)]]
+        );
+        db.execute_one("DROP TABLE t").unwrap();
+        assert!(db.catalog().table("t").is_none());
+        assert_ne!(db.db().meta().free_list_head, 0);
         db.close().unwrap();
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(crate::db::wal_path_for(&path));

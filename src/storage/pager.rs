@@ -216,9 +216,19 @@ impl Pager {
     /// 如果先写页再写日志，崩溃后可能出现「页已被重置、日志里却还有指向旧内容的记录」，
     /// 重放时旧行会复活到别人的页里。
     pub fn allocate_page(&mut self, page_type: PageType) -> Result<(u32, Page)> {
-        let page_id = if self.meta.free_list_head != 0 {
+        let reuse = self.meta.free_list_head != 0;
+        let page_id = if reuse {
             let head = self.meta.free_list_head;
             let recycled = self.read_page_raw(head)?;
+            if recycled.page_type()? != PageType::Free
+                || recycled.next_page() == head
+                || recycled.next_page() >= self.meta.page_count
+            {
+                return Err(DbError::Corruption {
+                    page_id: head,
+                    reason: "空闲页链非法",
+                });
+            }
             self.meta.free_list_head = recycled.next_page();
             head
         } else {
@@ -240,13 +250,20 @@ impl Pager {
             return Ok((page_id, page));
         }
 
+        // 复用时先从空闲链表移除该页，再重置页内容。若日志恰好在两条记录之间撕裂，
+        // 最多泄漏一个页，不会让空闲链表指向已经被其他用途占用的页。
+        if reuse {
+            self.log_meta_snapshot()?;
+        }
         if let Some(lsn) = self.log(Payload::NewPage {
             page_id,
             page_type: page_type as u8,
         })? {
             page.set_page_lsn(lsn);
         }
-        self.log_meta_snapshot()?;
+        if !reuse {
+            self.log_meta_snapshot()?;
+        }
 
         // **不写页、也不写 META**。原因有两条：
         // 1. 此刻日志还在缓冲区里，页的 page_lsn 超过了「已持久的日志末尾」。

@@ -238,12 +238,8 @@ pub fn compare(l: &Value, r: &Value) -> Result<Ordering> {
         (Value::Real(a), Value::Real(b)) => a
             .partial_cmp(b)
             .ok_or_else(|| DbError::Eval("NaN 不能参与比较".into())),
-        (Value::Int(a), Value::Real(b)) => (*a as f64)
-            .partial_cmp(b)
-            .ok_or_else(|| DbError::Eval("NaN 不能参与比较".into())),
-        (Value::Real(a), Value::Int(b)) => a
-            .partial_cmp(&(*b as f64))
-            .ok_or_else(|| DbError::Eval("NaN 不能参与比较".into())),
+        (Value::Int(a), Value::Real(b)) => compare_int_real(*a, *b),
+        (Value::Real(a), Value::Int(b)) => compare_int_real(*b, *a).map(Ordering::reverse),
         (Value::Text(a), Value::Text(b)) => Ok(a.cmp(b)),
         (Value::Bool(a), Value::Bool(b)) => Ok(a.cmp(b)),
         (Value::Null, Value::Null) => Ok(Ordering::Equal),
@@ -254,6 +250,31 @@ pub fn compare(l: &Value, r: &Value) -> Result<Ordering> {
             got: b.type_name(),
         }),
     }
+}
+
+fn compare_int_real(int: i64, real: f64) -> Result<Ordering> {
+    if real.is_nan() {
+        return Err(DbError::Eval("NaN 不能参与比较".into()));
+    }
+    let min = i64::MIN as f64;
+    if real < min {
+        return Ok(Ordering::Greater);
+    }
+    // i64::MAX as f64 会舍入到 2^63，因此用精确的排他上界。
+    if real >= -min {
+        return Ok(Ordering::Less);
+    }
+    let truncated = real as i64;
+    Ok(int.cmp(&truncated).then_with(|| {
+        // 只有小于 2^52 的浮点数可能有小数部分，此时转换回 f64 保持精确。
+        if real > truncated as f64 {
+            Ordering::Less
+        } else if real < truncated as f64 {
+            Ordering::Greater
+        } else {
+            Ordering::Equal
+        }
+    }))
 }
 
 fn type_static(v: &Value) -> &'static str {

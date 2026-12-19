@@ -8,6 +8,7 @@
 //! ```text
 //! cargo run --release --example bench            # 默认 10 万行
 //! cargo run --release --example bench -- 500000  # 指定规模
+//! cargo run --release --example bench -- sort    # 10 万行排序取五次中位数
 //! ```
 //!
 //! # 为什么 INSERT 要量两遍
@@ -34,6 +35,10 @@ use minidb::record::format::Value;
 const RANGE_SQL: &str = "SELECT id FROM bench WHERE k >= 500 AND k < 510";
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("sort") {
+        benchmark_sort();
+        return;
+    }
     let mut rows: i64 = std::env::args()
         .nth(1)
         .and_then(|s| s.parse().ok())
@@ -217,6 +222,63 @@ fn main() {
     drop(db);
     let _ = std::fs::remove_file(&small_path);
     let _ = std::fs::remove_file(wal_path_for(&small_path));
+}
+
+/// 无索引排序，预热后测量五次，包含 SQL 解析、执行与结果物化。
+fn benchmark_sort() {
+    let path = temp_path();
+    let mut db = Database::open_with(&path, 2048, false).unwrap();
+    db.execute_one("CREATE TABLE t (id INT, score INT, label TEXT)")
+        .unwrap();
+    db.execute_one("BEGIN").unwrap();
+    for start in (0..100_000).step_by(1000) {
+        let values: Vec<_> = (start..start + 1000)
+            .map(|i| {
+                let score = (i * 10037) % 997 + 1;
+                format!("({i},{score},'row_{i:08}_abcde_fghij_klmno_pqrst')")
+            })
+            .collect();
+        db.execute_one(&format!("INSERT INTO t VALUES {}", values.join(",")))
+            .unwrap();
+    }
+    db.execute_one("COMMIT").unwrap();
+
+    for (name, sql, expected) in [
+        (
+            "全量文本排序",
+            "SELECT id FROM t ORDER BY label DESC",
+            100_000,
+        ),
+        (
+            "全量表达式排序",
+            "SELECT id FROM t ORDER BY score * 3 + (id / 17) DESC, label ASC",
+            100_000,
+        ),
+        ("LIMIT 10", "SELECT id FROM t ORDER BY id DESC LIMIT 10", 10),
+        (
+            "LIMIT 10000",
+            "SELECT id FROM t ORDER BY id DESC LIMIT 10000",
+            10_000,
+        ),
+        (
+            "表达式 LIMIT 10000",
+            "SELECT id FROM t ORDER BY score * 3 + (id / 17) DESC, label ASC LIMIT 10000",
+            10_000,
+        ),
+    ] {
+        assert_eq!(db.execute_one(sql).unwrap().rows.len(), expected);
+        let mut times = Vec::with_capacity(5);
+        for _ in 0..5 {
+            let start = Instant::now();
+            std::hint::black_box(db.execute_one(sql).unwrap());
+            times.push(start.elapsed());
+        }
+        times.sort_unstable();
+        println!("{name:24} {:.2} ms", times[2].as_secs_f64() * 1000.0);
+    }
+    db.close().unwrap();
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(wal_path_for(&path));
 }
 
 /// 建一个库、灌 `rows` 行，返回（路径, 句柄, 单事务写入耗时）。

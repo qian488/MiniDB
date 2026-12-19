@@ -69,11 +69,21 @@ pub fn prefix_successor(key: &[u8]) -> Option<Vec<u8>> {
 ///
 /// 调用方保证这三者里至少有一项非空，且 `eq` 里不含 `NULL`
 /// （`col = NULL` 在 SQL 里恒为 UNKNOWN，不能拿来做索引定位）。
+/// REAL 等值前缀含零时，区间覆盖两种零的编码，调用方需继续检查原谓词。
 pub fn bounds_of(
     eq: &[Value],
     lower: Option<(Value, bool)>,
     upper: Option<(Value, bool)>,
 ) -> KeyBounds {
+    // 索引中 -0.0 与 +0.0 分别编码，而 SQL 比较把它们视为相等。
+    // 等值前缀出现零时，两种编码后的列继续由残余谓词过滤。
+    if let Some(zero) = eq.iter().position(|v| matches!(v, Value::Real(0.0))) {
+        return bounds_of(
+            &eq[..zero],
+            Some((Value::Real(-0.0), true)),
+            Some((Value::Real(0.0), true)),
+        );
+    }
     let base = encode_key(eq);
     let mut out = KeyBounds {
         lower: Some(base.clone()),
@@ -81,6 +91,10 @@ pub fn bounds_of(
     };
 
     if let Some((v, inclusive)) = lower {
+        let v = match v {
+            Value::Real(0.0) => Value::Real(if inclusive { -0.0 } else { 0.0 }),
+            _ => v,
+        };
         let mut k = base.clone();
         k.extend_from_slice(&encode_key(&[v]));
         if inclusive {
@@ -95,6 +109,10 @@ pub fn bounds_of(
     }
 
     if let Some((v, inclusive)) = upper {
+        let v = match v {
+            Value::Real(0.0) => Value::Real(if inclusive { 0.0 } else { -0.0 }),
+            _ => v,
+        };
         let mut k = base;
         k.extend_from_slice(&encode_key(&[v]));
         if inclusive {

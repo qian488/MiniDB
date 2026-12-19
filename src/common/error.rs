@@ -30,6 +30,8 @@ pub enum DbError {
     WriteConflict,
     /// 事务已被回滚。
     TxnAborted,
+    /// 事务号达到磁盘格式的上限。
+    TransactionIdExhausted,
     /// 表达式求值期的错误（除以 0 等），与语法/类型错误区分开。
     Eval(String),
     /// 约束冲突（NOT NULL 等），带列名等上下文。
@@ -66,6 +68,7 @@ impl fmt::Display for DbError {
             DbError::PageFull => write!(f, "页内空间不足"),
             DbError::WriteConflict => write!(f, "写写冲突，事务已回滚"),
             DbError::TxnAborted => write!(f, "事务已回滚"),
+            DbError::TransactionIdExhausted => write!(f, "事务号已耗尽，请导出数据并重建数据库"),
             DbError::Eval(msg) => write!(f, "求值错误: {msg}"),
             DbError::Constraint(msg) => write!(f, "约束冲突: {msg}"),
             DbError::Parse { line, col, msg } => {

@@ -9,7 +9,11 @@ use std::path::{Path, PathBuf};
 
 use minidb::btree::{BTree, KeyBuilder};
 use minidb::common::rid::Rid;
+use minidb::database::Database;
 use minidb::db::Db;
+use minidb::record::format::Value;
+use minidb::wal::log::{Wal, WAL_HEADER_SIZE};
+use minidb::wal::record::Payload;
 
 fn temp_dir(tag: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now()
@@ -603,5 +607,191 @@ fn random_crash_points_never_break_the_tree() {
         "崩溃恢复问题:\n{}",
         failures.join("\n")
     );
+    cleanup(&dir);
+}
+
+#[test]
+fn rollback_preserves_committed_entries_moved_during_splits() {
+    let dir = temp_dir("split_rollback");
+    let path = dir.join("t.db");
+    for crash in [false, true] {
+        let path = path.with_extension(if crash { "crash.db" } else { "rollback.db" });
+        let mut db = Database::open_with(&path, 32, false).unwrap();
+        db.execute("CREATE TABLE t (id INT PRIMARY KEY, v INT)")
+            .unwrap();
+        db.execute("BEGIN").unwrap();
+        for i in 0..150 {
+            db.execute_one(&format!("INSERT INTO t VALUES ({}, {})", i * 2, i))
+                .unwrap();
+        }
+        db.execute("COMMIT").unwrap();
+        db.execute("BEGIN").unwrap();
+        for i in 0..150 {
+            db.execute_one(&format!("INSERT INTO t VALUES ({}, {})", i * 2 + 1, -i))
+                .unwrap();
+        }
+        if crash {
+            db.db()
+                .pool()
+                .wal()
+                .unwrap()
+                .borrow_mut()
+                .flush_all()
+                .unwrap();
+            db.db().pool().abandon();
+            drop(db);
+            db = Database::open_with(&path, 32, false).unwrap();
+        } else {
+            db.execute("ROLLBACK").unwrap();
+        }
+        for i in 0..150 {
+            let rs = db
+                .execute_one(&format!("SELECT v FROM t WHERE id = {}", i * 2))
+                .unwrap();
+            assert_eq!(
+                rs.rows,
+                vec![vec![Value::Int(i)]],
+                "crash={crash}, id={}",
+                i * 2
+            );
+        }
+        let rs = db
+            .execute_one("SELECT id FROM t WHERE id >= 0 ORDER BY id")
+            .unwrap();
+        assert_eq!(
+            rs.rows,
+            (0..150)
+                .map(|i| vec![Value::Int(i * 2)])
+                .collect::<Vec<_>>()
+        );
+        drop(db);
+    }
+    cleanup(&dir);
+}
+
+#[test]
+fn draining_middle_leaves_preserves_range_order_and_reuses_pages() {
+    let dir = temp_dir("prune");
+    let db = Db::open_with(dir.join("t.db"), 16).unwrap();
+    let tree = BTree::create(db.pool(), 1).unwrap();
+    let rid = Rid {
+        page_id: 1,
+        slot_id: 1,
+    };
+    let n = 2_000;
+    for i in 0..n {
+        tree.insert(db.pool(), &ikey(i), rid).unwrap();
+    }
+    for i in 400..1600 {
+        assert!(tree.delete(db.pool(), &ikey(i), rid).unwrap());
+    }
+    assert!(tree.validate(db.pool()).is_ok());
+    assert_eq!(
+        dump(&tree, &db),
+        (0..400)
+            .chain(1600..n)
+            .map(|i| (ikey(i), rid))
+            .collect::<Vec<_>>()
+    );
+    let page_count = db.pool().page_count();
+    for i in 400..1600 {
+        tree.insert(db.pool(), &ikey(i), rid).unwrap();
+    }
+    assert_eq!(tree.validate(db.pool()).unwrap().entries, n as u64);
+    assert!(db.pool().page_count() <= page_count + 2);
+    drop(db);
+    cleanup(&dir);
+}
+
+#[test]
+fn torn_split_record_leaves_the_pre_split_tree_intact() {
+    let dir = temp_dir("split_torn");
+    let path = dir.join("t.db");
+    let anchor;
+    let prior = 162;
+    let rid = Rid {
+        page_id: 1,
+        slot_id: 1,
+    };
+    let truncate_at;
+    let wal_path;
+    {
+        let db = Db::open_with(&path, 64).unwrap();
+        let tree = BTree::create(db.pool(), 1).unwrap();
+        anchor = tree.anchor_page();
+        for i in 0..prior {
+            tree.insert(db.pool(), &ikey(i), rid).unwrap();
+        }
+        assert_eq!(tree.height(db.pool()).unwrap(), 1);
+        db.checkpoint().unwrap();
+        let baseline = db.pool().stats().writes;
+        tree.insert(db.pool(), &ikey(prior), rid).unwrap();
+        assert_eq!(tree.height(db.pool()).unwrap(), 2);
+        assert_eq!(db.pool().stats().writes, baseline);
+        let wal = db.pool().wal().unwrap();
+        let mut wal = wal.borrow_mut();
+        wal.flush_all().unwrap();
+        let base = wal.base_lsn();
+        wal_path = db.wal_path().to_path_buf();
+        let mut lsn = base + WAL_HEADER_SIZE;
+        loop {
+            let rec = Wal::read_record_at(&wal_path, base, lsn).unwrap();
+            if matches!(rec.payload, Payload::BtreeStructure { .. }) {
+                truncate_at = (lsn - base) as u64 + rec.encoded_len() as u64 - 1;
+                break;
+            }
+            lsn += rec.encoded_len() as u32;
+            assert!(lsn < wal.next_lsn());
+        }
+        drop(wal);
+        db.pool().abandon();
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&wal_path)
+        .unwrap()
+        .set_len(truncate_at)
+        .unwrap();
+    let db = Db::open_with(&path, 64).unwrap();
+    let tree = BTree::open(db.pool(), 1, anchor).unwrap();
+    assert_eq!(tree.validate(db.pool()).unwrap().height, 1);
+    assert_eq!(
+        dump(&tree, &db),
+        (0..prior).map(|i| (ikey(i), rid)).collect::<Vec<_>>()
+    );
+    assert!(tree.insert(db.pool(), &ikey(prior), rid).unwrap());
+    assert_eq!(tree.validate(db.pool()).unwrap().entries, prior as u64 + 1);
+    drop(db);
+    cleanup(&dir);
+}
+
+#[test]
+fn split_reserves_space_for_maximum_size_key_with_mixed_entry_lengths() {
+    let dir = temp_dir("mixed_key_lengths");
+    let db = Db::open_with(dir.join("t.db"), 16).unwrap();
+    let tree = BTree::create(db.pool(), 1).unwrap();
+    let rid = Rid {
+        page_id: 1,
+        slot_id: 1,
+    };
+    let mut keys = Vec::new();
+    for byte in 0..49u8 {
+        keys.push(vec![0, byte]);
+    }
+    for byte in 0..30u8 {
+        let mut key = vec![0; minidb::btree::node::MAX_KEY_SIZE];
+        key[0] = 1;
+        key[1] = byte;
+        keys.push(key);
+    }
+    for key in &keys {
+        assert!(tree.insert(db.pool(), key, rid).unwrap());
+    }
+    assert_eq!(tree.validate(db.pool()).unwrap().entries, keys.len() as u64);
+    assert_eq!(
+        dump(&tree, &db),
+        keys.into_iter().map(|key| (key, rid)).collect::<Vec<_>>()
+    );
+    drop(db);
     cleanup(&dir);
 }

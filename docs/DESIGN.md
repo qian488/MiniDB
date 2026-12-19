@@ -256,8 +256,8 @@ minidb.wal  追加写日志，64MB 一个 segment：wal/00000001.log
 ## 4. Buffer Pool
 
 - 帧数默认 256（1MB），可通过 `MINIDB_BUFFER_FRAMES` 覆盖；测试用小值（8 帧）逼出淘汰路径。
-- 数据结构：`Vec<Rc<RefCell<Frame>>>` + `HashMap<PageId, FrameId>` + CLOCK 指针。
-- `Frame { page: Option<Page>, page_id, pin_count: u16, dirty: bool, ref_bit: bool }`。
+- 数据结构：`Vec<Rc<Frame>>` + `HashMap<PageId, FrameId>` + 空闲帧栈 + CLOCK 指针。
+- 帧内页数据由 `RefCell` 管理，pin 计数、dirty 与引用位使用 `Cell`，独立于页数据借用。
 - 淘汰：从 CLOCK 指针找 `pin_count == 0` 且 `ref_bit == false` 的帧；脏页**必须先保证 `page_lsn` 对应 WAL 已 fsync**，再写回（WAL 规则 1）。
 - 并发模型（**已按实现修正**）：M6 之前是单线程模型，所以不用 `Mutex` 而用 `RefCell`。`PageGuard` 内部只持 `Rc<RefCell<Frame>>` 的克隆，因此**允许同时持有多个 guard**——这是 M4 B+Tree 分裂（父页 + 子页）的硬需求。代价是 `BufferPool: !Send`；真要并发读时换 `Arc<Mutex<Frame>>` 并重做 latch 协议（M6）。
 - 接口（已实现，`src/storage/buffer_pool.rs`）：
@@ -288,8 +288,8 @@ impl PageGuard {
 
 ### 5.1 记录格式（已按实现固化）
 
-`<db>.wal` 前 4 字节是 magic `MDW1`，随后是记录的直接拼接。`lsn` 等于记录在文件中的**字节偏移**
-（所以首条记录的 lsn 是 4）。这 4 字节**不是**可有可无的对齐填充：页头的 `page_lsn == 0`
+`<db>.wal` 的 12 字节文件头为 `MDW1 ‖ base_lsn u32 ‖ reserved u32`，随后是记录的直接拼接。
+`lsn = base_lsn + 文件偏移`，新日志首条记录的 LSN 为 `base_lsn + 12`。文件头保证 `page_lsn == 0`
 必须能无歧义地表示「从未写过日志」，如果首条记录的 lsn 也是 0，`page_lsn < lsn` 这道
 幂等闸门就无法区分「还没重放」和「已重放第一条」——首条 NEW_PAGE 会被静默跳过。
 这个 bug 在 M3 的真实测试里出现过一次，代价是整库重建失败。
@@ -305,7 +305,8 @@ impl PageGuard {
 | 16+n | 4 | `crc32c`（覆盖 **0..16+n，包含头部**） |
 
 `type`：`BEGIN=1` `COMMIT=2` `ABORT=3` `INSERT=4` `UPDATE=5` `DELETE=6` `CLR=7`
-`CHECKPOINT_BEGIN=8` `CHECKPOINT_END=9` `NEW_PAGE=10` `UPDATE_META=11` `SET_NEXT_PAGE=12`。
+`CHECKPOINT_BEGIN=8` `CHECKPOINT_END=9` `NEW_PAGE=10` `UPDATE_META=11` `SET_NEXT_PAGE=12`
+`BTREE_INSERT=13` `BTREE_DELETE=14` `PAGE_IMAGE=15`。
 
 payload：
 
@@ -318,6 +319,8 @@ payload：
 | `SET_NEXT_PAGE` | `page_id u32 ‖ next_page u32` |
 | `UPDATE_META` | 28B 全量快照 |
 | `CLR` | `undo_next_lsn u32 ‖ page_id u32 ‖ slot_id u16` |
+| `BTREE_INSERT` / `BTREE_DELETE` | `index_id i64 ‖ page_id u32 ‖ pos u16 ‖ entry bytes` |
+| `PAGE_IMAGE` | `page_id u32 ‖ 4096 字节镜像` 或 `0u32 ‖ (page_id u32 ‖ 4096 字节镜像)...`，后者表示一次 B+Tree 结构修改，见 FORMAT.md |
 
 三条设计理由：
 
@@ -359,21 +362,22 @@ payload：
 `flush_until` 采用「宁可多刷」策略：只要目标 lsn 还没 durable，就刷掉**整个**缓冲区。
 精确刷到某条记录会引入边界计算，而算错一次就是数据丢失；多写的这点字节在页淘汰频率下不值得省。
 
-部分写入（磁盘满）失败后，按文件实际长度裁剪缓冲区再返回错误，下一次重试从断点续写。
-若不这么做，重试会把整块缓冲区重复追加，lsn 与偏移从此永久错位。
+部分写入或 fsync 失败后，WAL 进入错误态，后续写入失败。重新打开数据库时恢复程序检查
+实际记录边界并截断撕裂尾部，确定提交状态后才能继续运行。
 
 ### 5.4 恢复流程（单趟 Analysis + Redo）
 
 ```
 1. Pager::open_or_create   读 META；file_pages < page_count 时补 FREE 空页，
                            file_pages > page_count 时先信任文件（下面会用日志修正）
-2. 从 offset 0 顺序扫描 WAL：
-   - crc / lsn / 长度任一不符 → 认为到达有效尾部
-   - 但若之后 64KB 内还能找到合法记录 → 判定「中间空洞」，报 Corruption 拒绝启动
+2. 验证文件头，自 offset 12 用缓冲读取顺序扫描 WAL：
+   - 已初始化数据库缺失 WAL 或文件头不全 → 报 Corruption
+   - crc / lsn / 长度不符 → 检查是否到达有效尾部
+   - CRC 正确但记录格式非法，或之后一个最大记录长度范围内存在合法记录 → 报 Corruption
 3. 边扫边重放（不区分事务归属，loser 的记录也要重放）：
    NEW_PAGE → 初始化页类型；INSERT/UPDATE/DELETE → 写指定槽；SET_NEXT_PAGE → 改链；
    UPDATE_META → 覆盖内存 META（按 meta_lsn 幂等）
-4. 写入所有重放过的页 + META，fsync；再把 WAL 截断到最后一个完整记录
+4. 写入发生修改的页与 META，fsync；再把 WAL 截断到最后一个完整记录
 ```
 
 `UPDATE_META` 的幂等戳就是**记录自身的 lsn**（写入时由 `Wal::append_inner` 打上）。
@@ -434,26 +438,13 @@ BEGIN/INSERT 还只在日志里，丢掉它等于丢掉「崩溃后要撤销什�
 
 ### 6.1 一次分裂的写顺序（崩溃安全的核心）
 
-分裂跨两个页，本身不可能原子。顺序的选择标准是：**任何中间状态都不能让条目不可达**。
+分裂先分配新页，再按条目字节数构造左右节点镜像，同时准备父节点或新根与锚点镜像。
+全部镜像以一条 `PAGE_IMAGE` 多页记录写入 WAL，然后应用到已 pin 的目标页。
+恢复时一条完整记录提供所有相关页的最终状态（逐页按 LSN 判定是否重做）。若分裂日志
+尚未完整写出，已分配的新页可能泄漏，原树的路由和叶子链保持一致。
 
-```
-1. 分配右页，把右半条目「复制」过去（左页原样保留）
-2. 叶子：右页 next = 左页 next；左页 next = 右页
-3. 把分隔键 + 右页页号插入父节点        ← 此刻右页才真正可达
-4. 把左页被复制走的那部分删掉
-```
-
-中断点分析：
-
-| 中断位置 | 后果 |
-| --- | --- |
-| 1~2 之间 | 右页是孤儿（泄漏几页），左页完整，查询无影响 |
-| 3 之后、4 之前 | 父节点已把 `>= 分隔键` 路由到右页，右页齐全；左页的残留副本只会在**叶子链顺序扫描**里多看到一次 |
-| 全部完成 | 一致 |
-
-即：**最坏是多看一条，绝不少看一条**。这是「没有 undo」的直接后果（§5.4）：崩溃时正在执行
-的那条语句会留下半成品。根分裂同样按「先备份、再换根、最后裁剪」的顺序，锚点更新是一条
-定长记录覆盖，不会出现「锚点空了」的中间态。
+摘除空叶、更新前驱链接和根降高也使用这种结构日志。结构变化在事务回滚时保留，退回的
+逻辑键可以重新按当前树形插入。摘除后释放的页可由 free list 复用。
 
 ### 6.2 WAL 记录粒度
 
@@ -541,18 +532,19 @@ fn visible(xmin, xmax) -> bool {
 
 | 日志记录 | 逆操作 |
 | --- | --- |
-| `Insert{page, slot}` | 把该行标成「被本事务删除」（写 `xmax`），行留在页里 |
+| `Insert{page, slot}` | 写 `xmax = XMAX_NO_TXN` 将该行标成已删除，行留在页里 |
 | `Update/Delete{page, slot, before}` | 把 `before` 整段写回（等长，原地覆盖） |
 | `BtreeInsert{index_id, entry}` | 按 `(key, RID)` 逻辑删除该条目 |
 | `BtreeDelete{index_id, entry}` | 按 `(key, RID)` 重新插入该条目 |
 | `NewPage` / `SetNextPage` / `UpdateMeta` | **不撤销**：页只泄漏不损坏；`page_count` 是只升不降的高水位 |
+| `BtreeStructure`（多页镜像） | 保留结构变化，逻辑叶子条目的逆操作在当前树形中执行 |
 
 「崩溃在回滚中途」因此自然收敛：下次恢复先重放全部日志（**包括已写下的撤销动作**），
 再对 loser 逆序撤销——先解除已做的撤销、再撤销原动作，净效果与一次做完相同。
 代价是重复劳动，收益是少一份需要持久化的状态机。ADR 29 记录了这个取舍。
 
-**内部节点条目（分裂提升的分隔键）不撤销**：分隔键是「松下界」（§3.8），删掉叶子条目后
-它仍然成立；而按位置恢复一个已经失效的槽号只会把树写坏。这也是 `BtreeDelete` 必须
+**B+Tree 结构变化通过 `BtreeStructure` 记录保留**，事务 undo 只撤销逻辑叶子操作。分隔键是「松下界」
+（§3.8），删掉叶子条目后它仍然成立。这也是 `BtreeDelete` 必须
 在日志里带 `entry` 字节、`BtreeInsert/BtreeDelete` 必须带 `index_id` 的原因——
 undo 需要「删的是哪个 (key,RID)」和「去哪棵树里删」。
 
@@ -567,9 +559,10 @@ undo 需要「删的是哪个 (key,RID)」和「去哪棵树里删」。
 | 退出时未提交 | 同上（checkpoint 只刷页，不代替提交） |
 | 显式事务里执行 DDL | 拒绝（`Unsupported`），事务不受影响 |
 
-DDL 不可回滚的原因很具体：`DROP TABLE` 会把页丢进空闲链表并**重置页类型**，页内容被
-覆盖后 undo 没有可恢复的来源。与其做半个（会在崩溃后留下「表在、页没了」的库），
-不如明确拒绝——这条限制在 `Database::run_stmt` 里写死，并有测试守着。
+DDL 使用单语句事务。`DROP TABLE` 和 `DROP INDEX` 先删除目录记录，提交持久化后释放页。
+崩溃恢复先撤销堆记录，再加载目录，最后撤销已有索引的逻辑操作，因此能处理建表只登记了部分列、
+建唯一索引回填失败或删表尚未提交的情况。若提交后回收页的过程中崩溃，剩余孤儿页可能泄漏。
+显式事务暂时只支持 DML。
 
 ### 7.6 已知缺口
 
@@ -578,7 +571,7 @@ DDL 不可回滚的原因很具体：`DROP TABLE` 会把页丢进空闲链表并
 - 更新走原地覆盖（放不下才换槽），没有旧版本链——单写者下没有读者会需要它；
 - ~~没有 VACUUM~~ → M9 补齐（§7.7）。剩下的缺口是「文件不会缩容」：回收只压页内空洞，
   不把空页还给 free list、也不截断文件；
-- 事务号耗尽（`u32`）需要 checkpoint + 重置，尚未实现。
+- 事务号耗尽（`u32`）时返回 `TransactionIdExhausted`，需要导出数据后重建数据库。
 
 ### 7.7 物理回收（`VACUUM`，M9）
 
@@ -600,8 +593,7 @@ DDL 不可回滚的原因很具体：`DROP TABLE` 会把页丢进空闲链表并
 
 **3. 日志记整页镜像**（ADR 36）：压缩不是「几条逻辑改动」，而是「整个页重新排布」。
 逻辑日志得记每个槽的新偏移、还得保证重放结果逐字节相同；整页镜像只有 4KB，重放就是
-`copy_from_slice` + `set_page_lsn` + `reseal`。这是全项目唯一破坏「不写整页镜像」原则
-的地方，理由写在 ADR 36 里。
+`copy_from_slice` + `set_page_lsn` + `reseal`。整页镜像还用于 B+Tree 的结构变更（§6.1）。
 
 顺序仍是 **先日志后改页**：先在副本上压出结果字节 → `pool.log(PageImage)` → 再把镜像
 拷回原页。日志没落盘就改页，等于把「不可重放」写进磁盘。
@@ -712,9 +704,9 @@ M8 实现补充（流式扫描与三处早停）：
   安全地回表读别的页。它和 `scan_visible` 逐行同序（有一个单元测试专门钉这件事）。
 - **`LIMIT` 靠「不再问下游要」实现**，不需要任何预算参数：`Exec::Limit` 发够 n 行就
   返回 `None`，上游的 `SeqScan` 自然停在原地（ADR 34）。
-- **`ORDER BY ... LIMIT n` 把截断下推给 `Sort`**：`bounded_sort` 只维护 n 行的有序数组，
-  新行先和「当前最差」比一次，比不过直接丢。`Project → Sort` 与裸 `Sort` 两种形态都认
-  （binder 只会产出这两种）。注意保留的是 `offset + n` 行——前 offset 行会被上层丢掉。
+- **`ORDER BY ... LIMIT n` 把截断下推给 `Sort`**：最大堆保留至多 `offset + n` 行，
+  新行与堆顶比较，替换堆顶的成本为 O(log(offset+n))。计算表达式的排序键只求值一次，列值直接读取。
+  最终对保留的行排序，前 offset 行由上层丢掉。
 - **`COUNT(*)` 无 `WHERE` 时不解码行**：`TableHeap::count_visible` 只数「页里没被删的
   槽位数」，`visible_bytes` 只看行头的 `xmin/xmax`，不解析列（ADR 33）。
   它比「扫描 + 解码 + count」快 3 倍，因为 `Tuple::decode` 才是那条路径的成本大头。
@@ -1017,8 +1009,8 @@ MiniDB/
 | 32 | 显式事务里任一语句失败 = 整个事务回滚 | 语句级 savepoint | savepoint 需要子事务与嵌套 undo，是另一个量级的工作；「错误即回滚」是 Postgres 的语义，用户重新 BEGIN 即可，而且它让「多行 INSERT 插到一半」永远不会留半截 |
 | 33 | `COUNT(*)` 无 `WHERE` 时直接数活槽位，不解码行 | 复用 `SeqScan` 数行 | 数行只需要「这行对当前快照可见吗」，而可见性只看行头的 `xmin/xmax`；`Tuple::decode` 把字节变成 `Vec<Value>` 的成本是这条路径的 2/3。实测快 2.8 倍，且这条路径不会有语义分叉——它和 `SeqScan` 用同一个 `visible_bytes` |
 | 34 | `LIMIT` 用「不再问下游要」实现早停，不引入预算/批次参数 | 给扫描算子传「最多取 n 行」的上限 | 拉模型里，算子停手就等于整个子树停手，不需要任何跨算子的参数协议；传参数会让每个算子都长出一个 `limit` 字段，且组合（`Limit(Join(Limit(...)))`）时语义纠缠。代价是扫描侧的清理只能靠 `Drop`，这对只读游标恰好够用 |
-| 35 | `ORDER BY ... LIMIT n` 用「n 行有序数组 + 二分插入」而不是堆 | 二叉堆 / 全量排序后截断 | 有序数组让「第 n+1 行比最差还差」变成**一次比较**就丢弃——绝大多数行走这条分支；堆要 `sift` 且只能在堆顶看到最差，淘汰成本更高。截断下推放在 `build()` 里做（而不是 plan 层），因为它依赖 `LIMIT` 与 `OFFSET` 的具体数值，属于执行期决策 |
-| 36 | `VACUUM` 写整页镜像（`Payload::PageImage`）而非逻辑日志 | 记「压掉了哪些槽、每个槽的新偏移」 | 压缩是**整页重排**：逻辑日志要逐槽记录偏移，体积不比 4KB 小，还得保证重放结果逐字节相同；镜像只有一条记录，重放就是拷字节 + 改 LSN + 重封页，天然幂等。这是全项目唯一写 FPI 的地方（ADR 7 的例外），代价是日志变胖——但 `VACUUM` 是用户显式触发、低频的操作，且只在真的压掉版本时才写 |
+| 35 | `ORDER BY ... LIMIT n` 使用最大堆 | M8 有序数组 / 全量排序 | 保留 `offset+n` 行，淘汰与补入最差元素的复杂度为 O(log(offset+n))。计算表达式的排序键缓存一次，稳定排序保留相等键的输入顺序 |
+| 36 | `VACUUM` 写整页镜像（`Payload::PageImage`） | 记压缩后的槽与偏移 | 压缩是整页重排，镜像重放直接覆盖并更新 LSN、校验和。B+Tree 多页结构变更也使用同一类型的记录（§6.1） |
 
 | 37 | 打开库时取**整库排他锁**（`File::try_lock`），拿不到就报 `Locked` | 不锁（现状）/ 用锁文件 | 不锁的代价不是「并发读写不一致」，而是**两个进程各自缓存页、各自刷盘**，最后静默写坏——等 checksum 报错时早不是第一现场。锁文件要额外处理「进程崩溃留下陈旧文件」，而 `std` 的文件锁随句柄关闭/进程退出自动释放。零依赖，Windows 是 `LockFileEx`、Unix 是 `flock` |
 | 38 | 投影裁剪保留**全宽 `Vec<Value>`**，未选中的列填 `NULL` | 稀疏行 / 变长行 | 全计划树里的表达式都按下标取列（`Expr::Column { idx }`），稀疏行要改这个契约，牵连 Sort/Join/Filter 每一处。填 `NULL` 的代价只是 `Vec` 长度不变（内存本来就按最宽的行分配），收益是解码时可以直接跳过 TEXT 的 UTF-8 校验与 `String` 分配；正确性靠「需要集合 = 整棵树引用集合」保证，未选中的列**永远不会被读到** |
@@ -1180,7 +1172,7 @@ MiniDB/
 | 编号 | 待办 | 现状（缺什么） | 做完的标志 | 规模 |
 | --- | --- | --- | --- | --- |
 | P0-1 | 半页写（torn page）自愈 | 只有页 checksum **检测**：读到坏页报 `Corruption`，没有双写缓冲、也没有 FPI。断电正好写坏一页 = 这页永久读不出来 | 模拟「写一半掉电」后能自愈：要么双写缓冲，要么用 M9 已有的 `Payload::PageImage` 在 checkpoint 后给每页留一份基线镜像，坏页从日志重建 | L |
-| P0-2 | 事务号 `u32` 耗尽后整库不可写 | `Wal::begin` 用 `checked_add` 分配事务号，**不会静默回绕**（回绕才是灾难：`xmin/xmax` 的大小比较全错，旧版本会重新「可见」）。真正的问题是耗尽时抛 `DbError::Internal`——那是「程序 bug」的语义，用户看不出该怎么办；且 checkpoint **不重置**事务号（`next_txn_id` 持久化在 META 里并只前移），所以库一旦接近上限就再也写不进去 | 接近上限时用一个**面向用户**的错误类型明确拒绝（提示「需导出重建」），并把 `Internal` 换成专门的错误分类；根治是 64 位事务号或 epoch 分段（要改行头宽度，牵动所有格式） | S（错误分类与提示）/ L（根治） |
+| P0-2 | 事务号 `u32` 耗尽后整库不可写 | `Wal::begin` 用 `checked_add` 分配事务号，目前返回面向用户的 `TransactionIdExhausted`，提示导出重建。checkpoint 保留事务号单调性 | 64 位事务号或 epoch 分段（涉及行头持久化格式） | L |
 | P0-3 | 索引与堆不一致时无自救手段 | 测试里有页校验，产品侧没有 `CHECK` / `REINDEX`。M9 的「索引指向已回收槽」是靠回表时跳过兜住的，一旦这条防御失效（例如将来允许页复用），只能人工修 | 提供两个入口：全库「索引 vs 全表」一致性校验、按定义重建单表索引；不一致时报出具体键与 RID | M |
 
 ### 24.2 P1 — 结构性能力
@@ -1209,7 +1201,7 @@ MiniDB/
 | 编号 | 待办 | 现状（缺什么） | 做完的标志 | 规模 |
 | --- | --- | --- | --- | --- |
 | P2-1 | 索引覆盖扫描（index-only） | 所有索引查询都按 RID 回表。M7 实测 50 万行时范围查询只剩 4.7×，瓶颈正是随机回表（48ms 里几乎全是它） | 当 SELECT/WHERE/ORDER BY 的列全在索引里时不回表；同一基准上 50 万行的比值明显回升 | M |
-| P2-2 | B+Tree 删除不合并、不借位（ADR 18） | 删空的节点只从链上摘掉，页数只增不减；反复插删后树变高变稀 | 兄弟借位 + 合并，且与 WAL/恢复对齐（合并要改兄弟页与父页三处，是这块的主要风险，也是它一直没做的原因） | M |
+| P2-2 | B+Tree 删除不合并、不借位（ADR 18） | 已支持空叶摘除、根降高及空页复用，非空低占用率节点仍分散 | 兄弟借位 + 合并，且与 WAL/恢复对齐 | M |
 | P2-3 | `DISTINCT` | 解析器显式拒绝：「暂不支持 DISTINCT」 | `SELECT DISTINCT a` 与 `DISTINCT a, b` 都支持，走排序去重（复用 M8 的 `Sort`） | S |
 | P2-4 | `IN` / `BETWEEN` / `LIKE` | 全无：`IN` 只能手写一串 `OR`，`LIKE` 连前缀匹配都没有 | 三个谓词都能下推：`IN` 折成索引等值集合，`BETWEEN` 折成闭区间，`LIKE 'abc%'` 折成前缀区间（正好复用 M7 的 `succ`） | S~M |
 | P2-5 | 子查询 | 无：`IN (SELECT ...)`、标量子查询、`EXISTS` 都不行 | 至少支持不相关子查询与 `IN (SELECT ...)`；相关子查询可后置。要先定「子查询结果怎么进 `Expr`」 | L |

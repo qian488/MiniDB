@@ -53,6 +53,12 @@ fn is_table_trailing_keyword(id: &str) -> bool {
     KEYWORDS.iter().any(|k| id.eq_ignore_ascii_case(k))
 }
 
+const NOT_PRECEDENCE: u8 = 3;
+const COMPARISON_PRECEDENCE: u8 = 4;
+const SIGN_PRECEDENCE: u8 = 7;
+// 绑定、求值和销毁表达式树也会递归，因此同时限制嵌套和左结合运算链。
+const MAX_EXPR_STEPS: usize = 256;
+
 struct Parser {
     toks: Vec<Token>,
     pos: usize,
@@ -181,6 +187,9 @@ impl Parser {
             "DELETE" => self.delete(),
             "EXPLAIN" => {
                 self.pos += 1;
+                if self.peek_is_kw("EXPLAIN") {
+                    return Err(self.err("EXPLAIN 不支持嵌套"));
+                }
                 let inner = self.statement()?;
                 match inner {
                     Stmt::Select(_)
@@ -518,33 +527,38 @@ impl Parser {
     // ---------- 表达式 ----------
 
     fn expr(&mut self) -> Result<Expr> {
-        self.parse_binary(0)
+        let mut steps_left = MAX_EXPR_STEPS;
+        self.parse_binary(0, &mut steps_left)
     }
 
     /// 优先级爬升：`min_prec` 以下的运算符不在本层结合。
-    fn parse_binary(&mut self, min_prec: u8) -> Result<Expr> {
-        let mut left = self.parse_unary()?;
-        while let Some((op, prec)) = self.peek_binop() {
+    fn parse_binary(&mut self, min_prec: u8, steps_left: &mut usize) -> Result<Expr> {
+        let mut left = self.parse_prefix(steps_left)?;
+        loop {
+            if min_prec <= COMPARISON_PRECEDENCE && self.eat_kw("IS") {
+                self.expr_step(steps_left)?;
+                let negated = self.eat_kw("NOT");
+                self.expect_kw("NULL")?;
+                left = Expr::IsNull {
+                    expr: Box::new(left),
+                    negated,
+                };
+                continue;
+            }
+            let Some((op, prec)) = self.peek_binop() else {
+                break;
+            };
             if prec < min_prec {
                 break;
             }
             self.pos += 1;
+            self.expr_step(steps_left)?;
             // 全部左结合：右操作数要求更高优先级
-            let right = self.parse_binary(prec + 1)?;
+            let right = self.parse_binary(prec + 1, steps_left)?;
             left = Expr::Binary {
                 op,
                 left: Box::new(left),
                 right: Box::new(right),
-            };
-        }
-
-        // `IS [NOT] NULL` 只能紧跟比较表达式，单独处理（不是普通二元运算符）
-        while self.eat_kw("IS") {
-            let negated = self.eat_kw("NOT");
-            self.expect_kw("NULL")?;
-            left = Expr::IsNull {
-                expr: Box::new(left),
-                negated,
             };
         }
 
@@ -561,12 +575,12 @@ impl Parser {
             }
             if let Tok::Sym(s) = &t.tok {
                 let op = match *s {
-                    "=" => Some((BinOp::Eq, 4)),
-                    "<>" => Some((BinOp::NotEq, 4)),
-                    "<" => Some((BinOp::Lt, 4)),
-                    "<=" => Some((BinOp::LtEq, 4)),
-                    ">" => Some((BinOp::Gt, 4)),
-                    ">=" => Some((BinOp::GtEq, 4)),
+                    "=" => Some((BinOp::Eq, COMPARISON_PRECEDENCE)),
+                    "<>" => Some((BinOp::NotEq, COMPARISON_PRECEDENCE)),
+                    "<" => Some((BinOp::Lt, COMPARISON_PRECEDENCE)),
+                    "<=" => Some((BinOp::LtEq, COMPARISON_PRECEDENCE)),
+                    ">" => Some((BinOp::Gt, COMPARISON_PRECEDENCE)),
+                    ">=" => Some((BinOp::GtEq, COMPARISON_PRECEDENCE)),
                     "+" => Some((BinOp::Add, 5)),
                     "-" => Some((BinOp::Sub, 5)),
                     "*" => Some((BinOp::Mul, 6)),
@@ -579,28 +593,38 @@ impl Parser {
         None
     }
 
-    fn parse_unary(&mut self) -> Result<Expr> {
+    fn expr_step(&self, steps_left: &mut usize) -> Result<()> {
+        *steps_left = steps_left
+            .checked_sub(1)
+            .ok_or_else(|| self.err("表达式过于复杂"))?;
+        Ok(())
+    }
+
+    fn parse_prefix(&mut self, steps_left: &mut usize) -> Result<Expr> {
         if self.eat_kw("NOT") {
-            let e = self.parse_unary()?;
+            self.expr_step(steps_left)?;
+            let e = self.parse_binary(NOT_PRECEDENCE, steps_left)?;
             return Ok(Expr::Unary {
                 op: UnaryOp::Not,
                 expr: Box::new(e),
             });
         }
         if self.eat_sym("-") {
-            let e = self.parse_unary()?;
+            self.expr_step(steps_left)?;
+            let e = self.parse_binary(SIGN_PRECEDENCE, steps_left)?;
             return Ok(Expr::Unary {
                 op: UnaryOp::Neg,
                 expr: Box::new(e),
             });
         }
         if self.eat_sym("+") {
-            return self.parse_unary();
+            self.expr_step(steps_left)?;
+            return self.parse_binary(SIGN_PRECEDENCE, steps_left);
         }
-        self.primary()
+        self.primary(steps_left)
     }
 
-    fn primary(&mut self) -> Result<Expr> {
+    fn primary(&mut self, steps_left: &mut usize) -> Result<Expr> {
         let tok = match self.peek().map(|t| t.tok.clone()) {
             Some(t) => t,
             None => return Err(self.err("表达式意外结束")),
@@ -620,7 +644,8 @@ impl Parser {
             }
             Tok::Sym("(") => {
                 self.pos += 1;
-                let e = self.expr()?;
+                self.expr_step(steps_left)?;
+                let e = self.parse_binary(0, steps_left)?;
                 self.expect_sym(")")?;
                 Ok(e)
             }
@@ -648,14 +673,15 @@ impl Parser {
                         self.pos += 1;
                         // 函数调用：ident '(' ... ')'
                         if self.eat_sym("(") {
+                            self.expr_step(steps_left)?;
                             let mut args = Vec::new();
                             let mut star = false;
                             if self.eat_sym("*") {
                                 star = true;
                             } else if !self.peek_is_sym(")") {
-                                args.push(self.expr()?);
+                                args.push(self.parse_binary(0, steps_left)?);
                                 while self.eat_sym(",") {
-                                    args.push(self.expr()?);
+                                    args.push(self.parse_binary(0, steps_left)?);
                                 }
                             }
                             self.expect_sym(")")?;
@@ -854,5 +880,24 @@ mod tests {
         assert!(parse_sql("").unwrap().is_empty());
         assert!(parse_sql(";;;").unwrap().is_empty());
         assert!(parse_one("").is_err());
+    }
+
+    #[test]
+    fn bounds_expression_complexity_with_a_parse_error() {
+        let allowed = format!("select {}1{}", "(".repeat(100), ")".repeat(100));
+        assert!(parse_one(&allowed).is_ok());
+        for expr in [
+            format!(
+                "{}1{}",
+                "(".repeat(MAX_EXPR_STEPS + 1),
+                ")".repeat(MAX_EXPR_STEPS + 1)
+            ),
+            format!("1{}", " + 1".repeat(MAX_EXPR_STEPS + 1)),
+        ] {
+            assert!(matches!(
+                parse_one(&format!("select {expr}")),
+                Err(DbError::Parse { .. })
+            ));
+        }
     }
 }

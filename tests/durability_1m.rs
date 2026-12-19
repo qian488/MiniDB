@@ -114,6 +114,10 @@ fn one_million_rows_survive_two_hundred_crashes() {
         total as f64 / started.elapsed().as_secs_f64()
     );
     assert_eq!(count(&mut db), total as i64);
+    // 使用列上的算术表达式迫使对照查询走 SeqScan，避免两个查询都使用 i_a。
+    let full_scan_sql = "SELECT COUNT(*) FROM t WHERE a + 0 >= 0 AND a + 0 < 500";
+    let explain = rows(&mut db, &format!("EXPLAIN {full_scan_sql}"));
+    assert!(matches!(&explain[0][0], Value::Text(plan) if plan.contains("SeqScan")));
 
     // 每条被改过的行的期望值：只记「改动过的」，不建 100 万条的内存模型
     let mut model: HashMap<i64, i64> = HashMap::new();
@@ -161,11 +165,8 @@ fn one_million_rows_survive_two_hundred_crashes() {
         if round % 20 == 0 {
             verify_all_pages(&db);
             let via_index = one_int(&mut db, "SELECT COUNT(*) FROM t WHERE a >= 0 AND a < 500");
-            let via_scan = rows(&mut db, "SELECT id FROM t WHERE a >= 0 AND a < 500").len();
-            assert_eq!(
-                via_index as usize, via_scan,
-                "第 {round} 轮：索引与全表扫描不一致"
-            );
+            let via_scan = one_int(&mut db, full_scan_sql);
+            assert_eq!(via_index, via_scan, "第 {round} 轮：索引与全表扫描不一致");
             eprintln!(
                 "第 {round} 轮：{} 行，崩溃+重开平均 {:.2}s",
                 total,

@@ -17,6 +17,7 @@
 //! 3. **redo 幂等只依赖 `page.page_lsn < record.lsn`**，所以每条 payload 必须自带
 //!    足够信息重放到「某一时刻的槽位内容」，不能依赖「记录顺序之外」的上下文。
 
+use crate::common::consts::PAGE_SIZE;
 use crate::common::crc32c::Crc32c;
 use crate::common::error::{DbError, Result};
 
@@ -117,6 +118,7 @@ impl RecordType {
                 | RecordType::SetNextPage
                 | RecordType::BtreeInsert
                 | RecordType::BtreeDelete
+                | RecordType::PageImage
         )
     }
 }
@@ -224,6 +226,12 @@ pub enum Payload {
         page_id: u32,
         image: Vec<u8>,
     },
+    /// 一条 PAGE_IMAGE 记录原子重放 B+Tree 的多个结构页。目标页 0 是保留标记，
+    /// 后接若干 `page_id u32 | image [u8; PAGE_SIZE]`，旧读取器会因 META 目标报错。
+    /// 结构变化不参与逻辑 undo。
+    BtreeStructure {
+        pages: Vec<(u32, Vec<u8>)>,
+    },
     UpdateMeta(MetaImage),
     Clr {
         undo_next_lsn: u32,
@@ -243,7 +251,7 @@ impl Payload {
             Payload::SetNextPage { .. } => RecordType::SetNextPage,
             Payload::BtreeInsert { .. } => RecordType::BtreeInsert,
             Payload::BtreeDelete { .. } => RecordType::BtreeDelete,
-            Payload::PageImage { .. } => RecordType::PageImage,
+            Payload::PageImage { .. } | Payload::BtreeStructure { .. } => RecordType::PageImage,
             Payload::UpdateMeta(_) => RecordType::UpdateMeta,
             Payload::Clr { .. } => RecordType::Clr,
         }
@@ -314,6 +322,13 @@ impl Payload {
             Payload::PageImage { page_id, image } => {
                 out.extend_from_slice(&page_id.to_le_bytes());
                 out.extend_from_slice(image);
+            }
+            Payload::BtreeStructure { pages } => {
+                out.extend_from_slice(&0u32.to_le_bytes());
+                for (page_id, image) in pages {
+                    out.extend_from_slice(&page_id.to_le_bytes());
+                    out.extend_from_slice(image);
+                }
             }
             Payload::UpdateMeta(meta) => meta.encode(out),
             Payload::Clr {
@@ -400,9 +415,32 @@ impl Payload {
             }
             RecordType::PageImage => {
                 let page_id = cur.u32()?;
-                Payload::PageImage {
-                    page_id,
-                    image: cur.rest().to_vec(),
+                if page_id != 0 {
+                    Payload::PageImage {
+                        page_id,
+                        image: cur.rest().to_vec(),
+                    }
+                } else {
+                    let raw = cur.rest();
+                    let (chunks, tail) = raw.as_chunks::<{ 4 + PAGE_SIZE }>();
+                    if chunks.is_empty() || !tail.is_empty() {
+                        return Err(DbError::Corruption {
+                            page_id,
+                            reason: "B+Tree 结构镜像记录长度不合法",
+                        });
+                    }
+                    let mut pages = Vec::new();
+                    for chunk in chunks {
+                        let id = rd_u32(chunk, 0);
+                        if id == 0 || pages.iter().any(|(p, _)| *p == id) {
+                            return Err(DbError::Corruption {
+                                page_id: id,
+                                reason: "B+Tree 结构镜像页号非法或重复",
+                            });
+                        }
+                        pages.push((id, chunk[4..].to_vec()));
+                    }
+                    Payload::BtreeStructure { pages }
                 }
             }
             RecordType::UpdateMeta => Payload::UpdateMeta(MetaImage::decode(bytes)?),
@@ -446,7 +484,7 @@ impl Payload {
             | Payload::BtreeDelete { page_id, .. }
             | Payload::PageImage { page_id, .. }
             | Payload::Clr { page_id, .. } => Some(*page_id),
-            Payload::Empty | Payload::UpdateMeta(_) => None,
+            Payload::Empty | Payload::UpdateMeta(_) | Payload::BtreeStructure { .. } => None,
         }
     }
 }
@@ -492,6 +530,15 @@ impl Record {
 
     /// 编码成完整记录（含头部与 crc）。
     pub fn encode(&self) -> Result<Vec<u8>> {
+        if let Payload::BtreeStructure { pages } = &self.payload {
+            if pages.is_empty()
+                || pages.iter().enumerate().any(|(i, (id, image))| {
+                    *id == 0 || image.len() != PAGE_SIZE || pages[..i].iter().any(|(p, _)| p == id)
+                })
+            {
+                return Err(DbError::Internal("B+Tree 结构镜像无效"));
+            }
+        }
         let mut payload = Vec::new();
         self.payload.encode(&mut payload);
         if payload.len() > MAX_PAYLOAD_SIZE {

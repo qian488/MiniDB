@@ -282,6 +282,69 @@ fn corrupted_middle_record_is_rejected() {
 }
 
 #[test]
+fn existing_database_requires_complete_wal_header() {
+    let dir = temp_dir("missing_wal");
+    let path = dir.join("t.db");
+    let wal_path = minidb::db::wal_path_for(&path);
+    let db = Db::open(&path).unwrap();
+    let _heap = TableHeap::create(db.pool()).unwrap();
+    db.close().unwrap();
+    let original = std::fs::read(&wal_path).unwrap();
+
+    std::fs::remove_file(&wal_path).unwrap();
+    assert!(matches!(Db::open(&path), Err(DbError::Corruption { .. })));
+    std::fs::write(&wal_path, &original[..5]).unwrap();
+    assert!(matches!(Db::open(&path), Err(DbError::Corruption { .. })));
+    assert_eq!(std::fs::read(&wal_path).unwrap(), original[..5]);
+    std::fs::write(&wal_path, original).unwrap();
+    Db::open(&path).unwrap().close().unwrap();
+    cleanup(&dir);
+}
+
+#[test]
+fn torn_page_reuse_does_not_leave_a_live_page_in_the_free_list() {
+    let dir = temp_dir("torn_reuse");
+    let path = dir.join("t.db");
+    let wal_path = minidb::db::wal_path_for(&path);
+    let remaining;
+    {
+        let db = Db::open(&path).unwrap();
+        let (first, guard) = db.pool().new_page(PageType::Heap).unwrap();
+        drop(guard);
+        let (second, guard) = db.pool().new_page(PageType::Heap).unwrap();
+        drop(guard);
+        db.pool().free_page(first).unwrap();
+        db.pool().free_page(second).unwrap();
+        remaining = first;
+        db.checkpoint().unwrap();
+        let (reused, guard) = db.pool().new_page(PageType::Heap).unwrap();
+        assert_eq!(reused, second);
+        drop(guard);
+        db.pool().wal().unwrap().borrow_mut().flush_all().unwrap();
+        db.pool().abandon();
+    }
+
+    let bytes = std::fs::read(&wal_path).unwrap();
+    let base = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+    let start = minidb::wal::log::WAL_HEADER_SIZE as usize;
+    let (first_record, len) =
+        minidb::wal::Record::decode(&bytes[start..], base + start as u32).unwrap();
+    assert!(matches!(
+        first_record.payload,
+        minidb::wal::record::Payload::UpdateMeta(_)
+    ));
+    // 只保留移出空闲链表的元数据与下一条记录的一小段撕裂尾。
+    std::fs::write(&wal_path, &bytes[..start + len + 5]).unwrap();
+    let db = Db::open(&path).unwrap();
+    assert_eq!(db.meta().free_list_head, remaining);
+    let (reused, guard) = db.pool().new_page(PageType::Heap).unwrap();
+    assert_eq!(reused, remaining);
+    drop(guard);
+    db.close().unwrap();
+    cleanup(&dir);
+}
+
+#[test]
 fn recovery_is_idempotent() {
     let dir = temp_dir("idem");
     let path = dir.join("t.db");

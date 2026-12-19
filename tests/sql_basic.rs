@@ -14,6 +14,27 @@ struct TestDb {
     keep: bool,
 }
 
+#[test]
+fn unique_indexes_treat_both_real_zero_encodings_as_equal() {
+    let mut f = TestDb::new("unique_zero");
+    f.run("CREATE TABLE t (a REAL, b INT); CREATE UNIQUE INDEX u ON t(a,b); INSERT INTO t VALUES (-0.0,1),(0.0,2)");
+    assert!(matches!(
+        f.db().execute_one("INSERT INTO t VALUES (0.0,1)"),
+        Err(DbError::AlreadyExists(_))
+    ));
+    assert!(matches!(
+        f.db().execute_one("UPDATE t SET b=1 WHERE b=2"),
+        Err(DbError::AlreadyExists(_))
+    ));
+    assert_eq!(f.one("SELECT COUNT(*) FROM t WHERE a=0.0"), Value::Int(2));
+    f.run("CREATE TABLE s (v REAL); INSERT INTO s VALUES (-0.0),(0.0)");
+    assert!(matches!(
+        f.db().execute_one("CREATE UNIQUE INDEX u2 ON s(v)"),
+        Err(DbError::AlreadyExists(_))
+    ));
+    assert!(f.db().catalog().index("u2").is_none());
+}
+
 impl TestDb {
     fn new(tag: &str) -> Self {
         let nanos = std::time::SystemTime::now()

@@ -2,7 +2,7 @@
 //!
 //! 为什么把 Analysis 和 Redo 合并成一趟：
 //! ARIES 的三阶段里，Analysis 的目的是算出「脏页表最小 rec_lsn」来缩小 redo 起点。
-//! 本版本 WAL 从不回收（不截断前半段），redo 从 offset 0 开始永远是安全的，
+//! 检查点只会回收已经持久化的数据对应的 WAL，redo 可从文件头后的第一条记录开始，
 //! 而 `page_lsn < record.lsn` 的判据会让已经落盘的记录被整条跳过。
 //! 于是少一趟扫描、少一份需要维护的脏页表，正确性不依赖任何统计信息。
 //!
@@ -17,23 +17,23 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use crate::common::consts::PAGE_SIZE;
+use crate::common::crc32c::crc32c;
 use crate::common::error::{DbError, Result};
 use crate::storage::page::{Page, PageType};
 use crate::storage::pager::{Meta, Pager};
-use crate::wal::log::{WAL_HEADER_SIZE, WAL_MAGIC};
-use crate::wal::record::{MetaImage, Payload, Record};
+use crate::wal::log::{end_lsn, read_header, WAL_HEADER_SIZE};
+use crate::wal::record::{
+    MetaImage, Payload, Record, MAX_PAYLOAD_SIZE, RECORD_HEADER_SIZE, RECORD_TRAILER_SIZE,
+};
 
 /// 恢复阶段同时缓存的页数上限。超过就整体写回，避免大库恢复时吃满内存。
 const PAGE_CACHE_LIMIT: usize = 2048;
-/// 判定「中间空洞」时向后搜索的最大距离。
-///
-/// 必须 ≥ 单条记录的最大长度（16 + 65535 + 4），否则一条「刚好合法的下一条记录」
-/// 若落在搜索窗口之外，真实损坏会被误判成撕裂尾而静默截断。
-const HOLE_SEARCH_LIMIT: u64 = 16 + 65535 + 4 + 1;
+const MIN_RECORD_SIZE: usize = RECORD_HEADER_SIZE + RECORD_TRAILER_SIZE;
+const MAX_RECORD_SIZE: usize = MIN_RECORD_SIZE + MAX_PAYLOAD_SIZE;
 
 /// 一个「崩溃时还在跑」的事务。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,51 +68,36 @@ pub struct RecoveryOutcome {
 /// WAL 文件已截断到最后一个完整记录。
 pub fn recover(pager: &mut Pager, wal_path: &Path) -> Result<RecoveryOutcome> {
     let mut outcome = RecoveryOutcome::default();
-    if !wal_path.exists() {
-        return Ok(outcome);
-    }
-    let file_len = std::fs::metadata(wal_path)?.len();
-    if file_len == 0 {
-        // 数据文件里已经有页，却一条日志都没有：不是新库，就是日志被删了。
-        // 此时页里的 page_lsn 全都大于「WAL 末尾」，后续重放会被永久跳过，
-        // 只能拒绝启动，而不是带着错乱的时间线继续跑。
-        if pager.meta().page_count > 1 {
-            return Err(DbError::Corruption {
-                page_id: u32::MAX,
-                reason: "WAL 缺失或为空，但数据文件里已有多页（日志被删除？）",
-            });
+    let (mut file, file_len) = match File::open(wal_path) {
+        Ok(file) => {
+            let len = file.metadata()?.len();
+            (Some(file), len)
         }
-        return Ok(outcome);
-    }
-    if file_len < WAL_HEADER_SIZE as u64 {
-        // 文件头没写完：日志里不可能有记录，直接收敛成空文件
-        let f = std::fs::OpenOptions::new().write(true).open(wal_path)?;
-        f.set_len(0)?;
-        f.sync_data()?;
-        return Ok(outcome);
-    }
-    let base = {
-        let mut head = [0u8; WAL_HEADER_SIZE as usize];
-        let mut f = File::open(wal_path)?;
-        f.read_exact(&mut head)?;
-        if head[0..4] != WAL_MAGIC {
-            return Err(DbError::Corruption {
-                page_id: u32::MAX,
-                reason: "WAL 文件头不匹配（不是 MiniDB 的日志文件）",
-            });
-        }
-        let base = u32::from_le_bytes([head[4], head[5], head[6], head[7]]);
-        let reserved = u32::from_le_bytes([head[8], head[9], head[10], head[11]]);
-        if reserved != 0 {
-            return Err(DbError::Corruption {
-                page_id: u32::MAX,
-                reason: "WAL 文件头的保留字段非零（版本不匹配？）",
-            });
-        }
-        base
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (None, 0),
+        Err(err) => return Err(err.into()),
     };
+    if file_len < u64::from(WAL_HEADER_SIZE) {
+        // 已初始化的数据库需要原日志的 LSN 基准，否则页上的旧 LSN 会挡住未来重放。
+        if *pager.meta() != Meta::default() {
+            return Err(DbError::Corruption {
+                page_id: u32::MAX,
+                reason: "已有数据库的 WAL 缺失或文件头不完整",
+            });
+        }
+        if file_len > 0 {
+            outcome.truncated_bytes = file_len;
+            let f = std::fs::OpenOptions::new().write(true).open(wal_path)?;
+            f.set_len(0)?;
+            f.sync_data()?;
+        }
+        return Ok(outcome);
+    }
+    let mut file = file.take().expect("至少已读到一个完整文件头");
+    let base = read_header(&mut file)?;
+    end_lsn(base, file_len)?;
 
-    let mut reader = RecordReader::new(wal_path, file_len, base)?;
+    let on_disk_meta = *pager.meta();
+    let mut reader = RecordReader::new(file, file_len, base);
     let mut txns: HashMap<u32, TxnState> = HashMap::new();
     // 每个事务的最后一条记录（loser 回滚要从这里逆序走 prev_lsn 链）
     let mut last_lsn: HashMap<u32, u32> = HashMap::new();
@@ -145,19 +130,28 @@ pub fn recover(pager: &mut Pager, wal_path: &Path) -> Result<RecoveryOutcome> {
         }
     }
 
-    let valid_end = reader.consumed() as u32;
+    let valid_end = reader.pos;
+    outcome.next_lsn = end_lsn(base, valid_end)?;
+    if on_disk_meta.meta_lsn >= outcome.next_lsn {
+        return Err(DbError::Corruption {
+            page_id: u32::MAX,
+            reason: "数据文件的 META LSN 超出有效 WAL 范围",
+        });
+    }
     pages.flush_all()?;
     drop(pages);
 
     // META 页在 redo 里只更新了内存副本，这里落盘。
-    pager.persist_meta_now()?;
+    if *pager.meta() != on_disk_meta {
+        pager.persist_meta_now()?;
+    }
     pager.flush()?;
 
     // 截断撕裂尾部：这是「部分写」唯一合法的处理方式（DESIGN §5.4）。
-    if (valid_end as u64) < file_len {
-        outcome.truncated_bytes = file_len - valid_end as u64;
+    if valid_end < file_len {
+        outcome.truncated_bytes = file_len - valid_end;
         let f = std::fs::OpenOptions::new().write(true).open(wal_path)?;
-        f.set_len(valid_end as u64)?;
+        f.set_len(valid_end)?;
         f.sync_data()?;
     }
 
@@ -186,7 +180,6 @@ pub fn recover(pager: &mut Pager, wal_path: &Path) -> Result<RecoveryOutcome> {
         v.sort_unstable();
         v
     };
-    outcome.next_lsn = base + valid_end as u32;
     Ok(outcome)
 }
 
@@ -301,6 +294,30 @@ fn apply(pages: &mut RedoPages<'_>, rec: &Record, outcome: &mut RecoveryOutcome)
             page.reseal();
             Ok(true)
         }),
+        Payload::BtreeStructure { pages: images } => {
+            // 一次分裂涉及多个页。完整 WAL 记录才可进入本分支；逐页的 LSN
+            // 判据允许恢复中途再次崩溃，并保护已经写入后续记录的页。
+            let mut redone = false;
+            for (page_id, image) in images {
+                // 镜像来自普通 B+Tree 页，不允许修改 META、HEAP 或 FREE 页。
+                let mut replacement = Page::from_bytes(*page_id, image)?;
+                if !replacement.page_type()?.is_btree() {
+                    return Err(DbError::Corruption {
+                        page_id: *page_id,
+                        reason: "B+Tree 结构镜像页类型非法",
+                    });
+                }
+                redone |= pages.with_page(*page_id, |page| {
+                    if page.page_lsn() >= rec.lsn {
+                        return Ok(false);
+                    }
+                    replacement.set_page_lsn(rec.lsn);
+                    *page = replacement;
+                    Ok(true)
+                })?;
+            }
+            Ok(redone)
+        }
         Payload::UpdateMeta(img) => {
             outcome.meta_updates += 1;
             // 幂等判据用记录自身的 lsn（写入时 `MetaImage::meta_lsn` 已打成同一个值）。
@@ -337,121 +354,86 @@ fn meta_from_image(img: &MetaImage) -> Meta {
 // ---------- WAL 读取 ----------
 
 struct RecordReader {
-    file: File,
+    file: BufReader<File>,
+    bytes: Vec<u8>,
     file_len: u64,
     pos: u64,
     /// lsn 基准：偏移 `off` 处的记录 lsn = `base + off`
     base: u32,
-    /// 已经完整读过的有效字节数（= 下一条记录的 lsn 减去 base）。
-    valid_end: u64,
 }
 
 impl RecordReader {
-    fn new(path: &Path, file_len: u64, base: u32) -> Result<Self> {
-        Ok(RecordReader {
-            file: File::open(path)?,
+    fn new(file: File, file_len: u64, base: u32) -> Self {
+        RecordReader {
+            file: BufReader::with_capacity(64 * 1024, file),
+            bytes: Vec::new(),
             file_len,
-            // 跳过文件头：它保证 lsn 永远不为 0，并携带 base_lsn
-            pos: WAL_HEADER_SIZE as u64,
+            // 调用方已经读取文件头，文件游标位于第一条记录。
+            pos: u64::from(WAL_HEADER_SIZE),
             base,
-            valid_end: WAL_HEADER_SIZE as u64,
-        })
-    }
-
-    fn consumed(&self) -> u64 {
-        self.valid_end
+        }
     }
 
     /// 取下一条记录。返回 None 表示到达有效尾部（可能是干净结尾，也可能是撕裂记录）。
     fn next(&mut self) -> Result<Option<Record>> {
-        if self.pos
-            + (crate::wal::record::RECORD_HEADER_SIZE + crate::wal::record::RECORD_TRAILER_SIZE)
-                as u64
-            > self.file_len
-        {
+        if self.pos + MIN_RECORD_SIZE as u64 > self.file_len {
             return Ok(None);
         }
 
-        let mut header = [0u8; crate::wal::record::RECORD_HEADER_SIZE];
-        self.file.seek(SeekFrom::Start(self.pos))?;
+        let mut header = [0u8; RECORD_HEADER_SIZE];
         self.file.read_exact(&mut header)?;
         let payload_len = u16::from_le_bytes([header[14], header[15]]) as usize;
-        let total = crate::wal::record::RECORD_HEADER_SIZE
-            + payload_len
-            + crate::wal::record::RECORD_TRAILER_SIZE;
+        let total = MIN_RECORD_SIZE + payload_len;
 
         if self.pos + total as u64 > self.file_len {
             // payload_len 声称的长度超过文件剩余长度。可能是撕裂尾，也可能是头被写坏
             // 导致长度字段是垃圾——必须区分，否则会把「中间空洞」当尾部静默截断。
-            if self.find_later_record()? {
+            return self.check_tail();
+        }
+
+        self.bytes.resize(total, 0);
+        self.bytes[..RECORD_HEADER_SIZE].copy_from_slice(&header);
+        self.file
+            .read_exact(&mut self.bytes[RECORD_HEADER_SIZE..])?;
+
+        match Record::decode(&self.bytes, self.base + self.pos as u32) {
+            Ok((rec, used)) => {
+                debug_assert_eq!(used, total);
+                self.pos += total as u64;
+                Ok(Some(rec))
+            }
+            Err(err) => {
+                // 完整且 checksum 正确的记录属于格式错误，不能作为撕裂尾静默删除。
+                let crc_at = total - RECORD_TRAILER_SIZE;
+                let stored = u32::from_le_bytes(self.bytes[crc_at..].try_into().unwrap());
+                if crc32c(&self.bytes[..crc_at]) == stored {
+                    return Err(err);
+                }
+                self.check_tail()
+            }
+        }
+    }
+
+    /// 在下一条记录可能开始的范围内寻找有效记录，读取窗口须容纳记录的完整内容。
+    fn check_tail(&mut self) -> Result<Option<Record>> {
+        let start = self.pos + 1;
+        let bytes = (self.file_len - start).min((2 * MAX_RECORD_SIZE - 1) as u64) as usize;
+        self.bytes.resize(bytes, 0);
+        self.file.seek(SeekFrom::Start(start))?;
+        self.file.read_exact(&mut self.bytes)?;
+
+        for (offset, prefix) in self.bytes.windows(4).take(MAX_RECORD_SIZE).enumerate() {
+            let expected = self.base + start as u32 + offset as u32;
+            if prefix == expected.to_le_bytes()
+                && Record::decode(&self.bytes[offset..], expected).is_ok()
+            {
                 return Err(DbError::Corruption {
                     page_id: u32::MAX,
                     reason: "WAL 中间存在损坏记录（其后仍有合法记录），拒绝继续恢复",
                 });
             }
-            return Ok(None);
         }
-
-        let mut buf = vec![0u8; total];
-        self.file.seek(SeekFrom::Start(self.pos))?;
-        self.file.read_exact(&mut buf)?;
-
-        match Record::decode(&buf, self.base + self.pos as u32) {
-            Ok((rec, used)) => {
-                debug_assert_eq!(used, total);
-                self.pos += total as u64;
-                self.valid_end = self.pos;
-                Ok(Some(rec))
-            }
-            Err(err) => {
-                // 尾部坏了可以截断；但若后面还能找到一条合法记录，说明这是**中间空洞**，
-                // 静默截断会丢掉已提交的数据，必须报错。
-                if self.find_later_record()? {
-                    return Err(DbError::Corruption {
-                        page_id: u32::MAX,
-                        reason: "WAL 中间存在损坏记录（其后仍有合法记录），拒绝继续恢复",
-                    });
-                }
-                let _ = err;
-                Ok(None)
-            }
-        }
-    }
-
-    /// 在当前位置之后搜索一条「lsn == 偏移 且 crc 正确」的记录。
-    fn find_later_record(&mut self) -> Result<bool> {
-        let start = self.pos + 1;
-        let end = (self.pos + HOLE_SEARCH_LIMIT).min(self.file_len);
-        if end <= start {
-            return Ok(false);
-        }
-        let mut window = vec![0u8; (end - start) as usize];
-        self.file.seek(SeekFrom::Start(start))?;
-        self.file.read_exact(&mut window)?;
-
-        for offset in 0..window.len() {
-            let abs = start + offset as u64;
-            if abs + 20 > self.file_len {
-                break;
-            }
-            // lsn 必须等于 base + 绝对偏移，先比 4 字节，避免对每个位置都算 crc
-            let cand = &window[offset..];
-            if cand.len() < 20 {
-                break;
-            }
-            let expect_lsn = self.base + abs as u32;
-            if u32::from_le_bytes([cand[0], cand[1], cand[2], cand[3]]) != expect_lsn {
-                continue;
-            }
-            let plen = u16::from_le_bytes([cand[14], cand[15]]) as usize;
-            if abs + (16 + plen + 4) as u64 > self.file_len {
-                continue;
-            }
-            if Record::decode(&window[offset..offset + 16 + plen + 4], expect_lsn).is_ok() {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        Ok(None)
     }
 }
 
@@ -459,7 +441,7 @@ impl RecordReader {
 
 struct RedoPages<'a> {
     pager: &'a mut Pager,
-    cache: HashMap<u32, Page>,
+    cache: HashMap<u32, (Page, bool)>,
     applied: u64,
 }
 
@@ -484,7 +466,11 @@ impl<'a> RedoPages<'a> {
         self.pager.meta().page_count
     }
 
-    fn with_page<T>(&mut self, page_id: u32, f: impl FnOnce(&mut Page) -> Result<T>) -> Result<T> {
+    fn with_page(
+        &mut self,
+        page_id: u32,
+        f: impl FnOnce(&mut Page) -> Result<bool>,
+    ) -> Result<bool> {
         // 0 号页是 META，只能通过 UPDATE_META 逻辑记录更新。
         // 若日志里出现指向 0 号页的页级记录，那是数据损坏，绝不能把它当普通页写回去。
         if page_id == 0 {
@@ -504,11 +490,12 @@ impl<'a> RedoPages<'a> {
                 // 随后的 NEW_PAGE 记录会把它初始化成正确类型。
                 None => Page::new(PageType::Free),
             };
-            self.cache.insert(page_id, loaded);
+            self.cache.insert(page_id, (loaded, false));
         }
-        let page = self.cache.get_mut(&page_id).expect("刚插入");
-        let out = f(page)?;
-        Ok(out)
+        let (page, dirty) = self.cache.get_mut(&page_id).expect("刚插入");
+        let changed = f(page)?;
+        *dirty |= changed;
+        Ok(changed)
     }
 
     fn flush_all(&mut self) -> Result<()> {
@@ -516,10 +503,13 @@ impl<'a> RedoPages<'a> {
             return Ok(());
         }
         // 按页号顺序写回，减少随机 IO
-        let mut ids: Vec<u32> = self.cache.keys().copied().collect();
-        ids.sort_unstable();
-        for id in ids {
-            let page = self.cache.remove(&id).expect("刚取的键");
+        let mut dirty: Vec<_> = self
+            .cache
+            .drain()
+            .filter_map(|(id, (page, dirty))| dirty.then_some((id, page)))
+            .collect();
+        dirty.sort_unstable_by_key(|(id, _)| *id);
+        for (id, page) in dirty {
             self.pager.write_page_at(id, &page)?;
             self.applied += 1;
         }
@@ -567,7 +557,7 @@ mod tests {
             pages
                 .with_page(i, |p| {
                     p.insert_record(b"x")?;
-                    Ok(())
+                    Ok(true)
                 })
                 .unwrap();
         }
@@ -580,5 +570,51 @@ mod tests {
         }
         let _ = std::fs::remove_file(&path);
         let _ = PAGE_SIZE;
+    }
+
+    #[test]
+    fn recovery_does_not_rewrite_pages_that_are_already_current() {
+        let path = temp_path("clean_cache");
+        let mut pager = Pager::open_or_create(&path).unwrap();
+        let (id, _) = pager.allocate_page(PageType::Heap).unwrap();
+        let mut pages = RedoPages::new(&mut pager);
+        assert!(!pages.with_page(id, |_| Ok(false)).unwrap());
+        pages.flush_all().unwrap();
+        assert_eq!(pages.applied, 0);
+        drop(pages);
+        drop(pager);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn corruption_before_maximum_length_record_is_detected() {
+        let path = temp_path("long_record");
+        let make_record = |lsn| {
+            Record::new(
+                lsn,
+                0,
+                0,
+                Payload::Insert {
+                    page_id: 1,
+                    slot_id: 0,
+                    tuple: vec![42; MAX_PAYLOAD_SIZE - 6],
+                },
+            )
+            .encode()
+            .unwrap()
+        };
+        let mut first = make_record(WAL_HEADER_SIZE);
+        let second = make_record(WAL_HEADER_SIZE + first.len() as u32);
+        first[RECORD_HEADER_SIZE + 10] ^= 1;
+        let mut bytes = vec![0; WAL_HEADER_SIZE as usize];
+        bytes.extend(first);
+        bytes.extend(second);
+        std::fs::write(&path, &bytes).unwrap();
+        let mut file = File::open(&path).unwrap();
+        file.seek(SeekFrom::Start(WAL_HEADER_SIZE.into())).unwrap();
+        let mut reader = RecordReader::new(file, bytes.len() as u64, 0);
+        assert!(matches!(reader.next(), Err(DbError::Corruption { .. })));
+        drop(reader);
+        let _ = std::fs::remove_file(path);
     }
 }

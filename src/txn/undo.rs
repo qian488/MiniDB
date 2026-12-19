@@ -18,7 +18,7 @@
 //!
 //! | 日志记录 | 逆操作 |
 //! | --- | --- |
-//! | `Insert{page, slot}` | 把该行标成「被 txn 删除」（写 `xmax`），行留在页里等 GC |
+//! | `Insert{page, slot}` | 把该行标成已删除（写 `XMAX_NO_TXN`），行留在页里等 GC |
 //! | `Update/Delete{page, slot, before}` | 把 `before` 整段写回（等长，原地覆盖） |
 //! | `BtreeInsert/BtreeDelete{index_id, entry}` | 按 `(key, RID)` 做逻辑删除 / 重新插入 |
 //!
@@ -29,7 +29,7 @@ use crate::btree::{node, BTree};
 use crate::catalog::Catalog;
 use crate::common::error::{DbError, Result};
 use crate::db::Db;
-use crate::record::format::{row_header, set_row_xmax, XMAX_NONE};
+use crate::record::format::{row_header, set_row_xmax, XMAX_NONE, XMAX_NO_TXN};
 use crate::storage::buffer_pool::BufferPool;
 use crate::storage::page::PageType;
 use crate::wal::record::{Payload, Record};
@@ -62,15 +62,35 @@ pub fn rollback_txn(
         ..Default::default()
     };
     for rec in &records {
-        apply_inverse(pool, catalog, txn_id, rec, &mut stats)?;
+        apply_inverse(pool, Some(catalog), rec, &mut stats)?;
     }
     Ok(stats)
 }
 
+/// 恢复时先撤销堆记录，再加载目录，最后撤销仍存在的索引中的逻辑操作。
+/// CREATE TABLE/INDEX 可能只写了一部分目录行；在堆记录恢复前无法可靠加载目录。
+pub(crate) fn rollback_recovery(db: &Db, txn_id: u32) -> Result<Catalog> {
+    let pool = db.pool();
+    let records = db.txn_records(txn_id)?;
+    let mut stats = UndoStats::default();
+    for rec in &records {
+        apply_inverse(pool, None, rec, &mut stats)?;
+    }
+    let catalog = Catalog::open(pool)?;
+    for rec in &records {
+        if matches!(
+            rec.payload,
+            Payload::BtreeInsert { .. } | Payload::BtreeDelete { .. }
+        ) {
+            apply_inverse(pool, Some(&catalog), rec, &mut stats)?;
+        }
+    }
+    Ok(catalog)
+}
+
 fn apply_inverse(
     pool: &BufferPool,
-    catalog: &Catalog,
-    txn_id: u32,
+    catalog: Option<&Catalog>,
     rec: &Record,
     stats: &mut UndoStats,
 ) -> Result<()> {
@@ -79,9 +99,7 @@ fn apply_inverse(
         Payload::Insert {
             page_id, slot_id, ..
         } => {
-            if page_type(pool, *page_id)? == PageType::Heap
-                && uninsert(pool, *page_id, *slot_id, txn_id)?
-            {
+            if page_type(pool, *page_id)? == PageType::Heap && uninsert(pool, *page_id, *slot_id)? {
                 stats.rows += 1;
             }
         }
@@ -105,6 +123,9 @@ fn apply_inverse(
         Payload::BtreeInsert {
             index_id, entry, ..
         } => {
+            let Some(catalog) = catalog else {
+                return Ok(());
+            };
             let Some((key, rid)) = node::decode_leaf_entry(entry) else {
                 return Ok(()); // 内部节点条目：不撤销
             };
@@ -125,6 +146,9 @@ fn apply_inverse(
         Payload::BtreeDelete {
             index_id, entry, ..
         } => {
+            let Some(catalog) = catalog else {
+                return Ok(());
+            };
             let Some((key, rid)) = node::decode_leaf_entry(entry) else {
                 return Ok(());
             };
@@ -160,7 +184,7 @@ fn open_tree(pool: &BufferPool, catalog: &Catalog, index_id: i64) -> Result<Opti
 }
 
 /// 撤销一次插入：只写 `xmax`，不动物理空间。
-fn uninsert(pool: &BufferPool, page_id: u32, slot_id: u16, txn_id: u32) -> Result<bool> {
+fn uninsert(pool: &BufferPool, page_id: u32, slot_id: u16) -> Result<bool> {
     let before = {
         let guard = pool.fetch(page_id)?;
         let page = guard.page();
@@ -177,7 +201,7 @@ fn uninsert(pool: &BufferPool, page_id: u32, slot_id: u16, txn_id: u32) -> Resul
         return Ok(false);
     }
     let mut after = before.clone();
-    set_row_xmax(&mut after, txn_id);
+    set_row_xmax(&mut after, XMAX_NO_TXN);
     write_row(pool, page_id, slot_id, before, after)
 }
 
